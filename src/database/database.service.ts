@@ -5,7 +5,7 @@ import {
 } from '@nestjs/common';
 import { Ref, ListOptions, DeleteOptions, HistoryOptions } from '../interfaces';
 import { Collection, CollectionInput, DocumentInput } from '../schema';
-import { DbConnection, DbDocument, DbEvent } from './interfaces';
+import { CollectionSummary, DbConnection, DbDocument, DbEvent } from './interfaces';
 
 @Injectable()
 export abstract class DatabaseService implements DbConnection {
@@ -21,9 +21,19 @@ export abstract class DatabaseService implements DbConnection {
     duringTransaction: (conn: DbConnection) => Promise<T>,
   ): Promise<T>;
 
+  abstract withConnection<T>(
+    duringConnection: (conn: DbConnection) => Promise<T>,
+  ): Promise<T>;
+
   async initialize(input: CollectionInput): Promise<Collection> {
     return this.withTransaction((conn) => {
       return conn.initialize(input);
+    });
+  }
+
+  async getCollections(): Promise<CollectionSummary[]> {
+    return this.withConnection((conn) => {
+      return conn.getCollections();
     });
   }
 

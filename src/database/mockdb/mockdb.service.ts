@@ -11,13 +11,27 @@ import {
   CollectionInput,
   DocumentInput,
 } from '../../schema';
-import { DbConnection, DbDocument, DbEvent } from '../interfaces';
+import {
+  CollectionSummary,
+  DbConnection,
+  DbDocument,
+  DbEvent,
+} from '../interfaces';
 import { DatabaseService } from '../database.service';
 
 @Injectable()
 export class MockdbService extends DatabaseService {
   async initialize({ id }: CollectionInput): Promise<Collection> {
     return { id };
+  }
+
+  async getCollections(): Promise<CollectionSummary[]> {
+    return [
+      {
+        id: 'mock-collection',
+        systems: [{ id: 'mock-system', records: 1 }],
+      },
+    ];
   }
 
   async list(
@@ -139,6 +153,12 @@ export class MockdbService extends DatabaseService {
 
   async createEvent(ref: Ref, event: DbEvent): Promise<DbEvent> {
     return event;
+  }
+
+  async withConnection<T>(
+    duringConnection: (conn: DbConnection) => Promise<T>,
+  ): Promise<T> {
+    return await duringConnection(this);
   }
 
   async withTransaction<T>(

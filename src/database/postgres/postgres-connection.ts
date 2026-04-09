@@ -7,7 +7,12 @@ import {
   HistoryOptions,
 } from '../../interfaces';
 import { Collection, CollectionInput, DocumentInput } from '../../schema';
-import { DbConnection, DbDocument, DbEvent } from '../interfaces';
+import {
+  CollectionSummary,
+  DbConnection,
+  DbDocument,
+  DbEvent,
+} from '../interfaces';
 
 export class PostgresConnection implements DbConnection {
   private readonly logger = new Logger(PostgresConnection.name);
@@ -22,6 +27,38 @@ export class PostgresConnection implements DbConnection {
     await this.createDocumentTable(id);
     await this.createEventTable(id);
     return { id };
+  }
+
+  async getCollections(): Promise<CollectionSummary[]> {
+    const { rows } = await this.conn.query(`
+      SELECT table_name
+      FROM information_schema.tables
+      WHERE table_schema = current_schema()
+      AND table_name NOT LIKE '%Events'
+    `);
+    const summaries: CollectionSummary[] = [];
+    for (const row of rows) {
+      const collection = row.table_name;
+      try {
+        const { rows: counts } = await this.conn.query(`
+          SELECT system, count(*) as count
+          FROM ${this.conn.escapeIdentifier(collection)}
+          GROUP BY system
+        `);
+        summaries.push({
+          id: collection,
+          systems: counts.map((c) => ({
+            id: c.system,
+            records: parseInt(c.count, 10),
+          })),
+        });
+      } catch (err) {
+        this.logger.debug(
+          `Skipping table "${collection}" as it does not appear to be a triteia collection: ${err.message}`,
+        );
+      }
+    }
+    return summaries;
   }
 
   async list(

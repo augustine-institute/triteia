@@ -25,7 +25,7 @@ import {
 } from './schema';
 import { DatabaseService } from './database/database.service';
 import { AppEvents } from './events/app.events';
-import { DbDocument, DbEvent } from './database/interfaces';
+import { CollectionSummary, DbDocument, DbEvent } from './database/interfaces';
 
 type AnyRecord = Record<string | number | symbol, unknown>;
 
@@ -40,6 +40,10 @@ export class AppService {
 
   async initialize(collection: CollectionInput): Promise<Collection> {
     return this.database.initialize(collection);
+  }
+
+  async getCollections(): Promise<CollectionSummary[]> {
+    return this.database.getCollections();
   }
 
   async list(

@@ -21,6 +21,9 @@ A data storage tool designed to assist with integrations and automation pipeline
 # initialize a collection of users
 curl localhost:3000/collections -H 'Content-type: application/json' -d '{"id":"users"}'
 
+# list all collections and record counts for each system
+curl localhost:3000/collections
+
 # save a record (file should contain system, id, globalId, name, content)
 curl localhost:3000/collections/users -H 'Content-type: application/json' -d @jsonFile
 
@@ -61,20 +64,21 @@ curl "localhost:3000/collections/users?createdAfter=2024-01-01&createdBefore=202
 
 ## API Endpoint Summary
 
-| Endpoint                                                  | Method | Description                                     |
-| --------------------------------------------------------- | ------ | ----------------------------------------------- |
-| `/`                                                       | GET    | Root endpoint - API overview                    |
-| `/health`                                                 | GET    | Health check                                    |
-| `/graphql`                                                | GET    | GraphQL interface                               |
-| `/collections`                                            | POST   | Initialize a new collection                     |
-| `/collections/:collection`                                | POST   | Save a document                                 |
-| `/collections/:collection/:system?`                       | GET    | List documents                                  |
-| `/collections/:collection/:system/:id`                    | GET    | Load a specific document                        |
-| `/collections/:collection/:system/:id`                    | DELETE | Delete a document                               |
-| `/collections/:collection/:system/:id/content`            | GET    | Load content only                               |
-| `/collections/:collection/:system/:id/content`            | PUT    | Save content only                               |
-| `/collections/:collection/:system/:id/related/:reqSystem?`| GET    | List related documents                          |
-| `/history/:collection/:system/:id`                        | GET    | Retrieve full event history                     |
+| Method | Endpoint                                                  | Description                                     |
+| ------ | --------------------------------------------------------- | ----------------------------------------------- |
+| GET    | `/`                                                       | Root endpoint - API overview                    |
+| GET    | `/health`                                                 | Health check                                    |
+| GET    | `/graphql`                                                | GraphQL interface                               |
+| POST   | `/collections`                                            | Initialize a new collection                     |
+| GET    | `/collections`                                            | List all collections and their systems          |
+| POST   | `/collections/:collection`                                | Save a document                                 |
+| GET    | `/collections/:collection/:system?`                       | List documents                                  |
+| GET    | `/collections/:collection/:system/:id`                    | Load a specific document                        |
+| DELETE | `/collections/:collection/:system/:id`                    | Delete a document                               |
+| GET    | `/collections/:collection/:system/:id/content`            | Load content only                               |
+| PUT    | `/collections/:collection/:system/:id/content`            | Save content only                               |
+| GET    | `/collections/:collection/:system/:id/related/:reqSystem?`| List related documents                          |
+| GET    | `/history/:collection/:system/:id`                        | Retrieve full event history                     |
 
 ## Health Check Endpoint
 
@@ -118,6 +122,18 @@ curl "localhost:3000/collections/users?createdAfter=2024-01-01&createdBefore=202
     ```
 *   **Response:** A `Collection` object.
 *   **Notes:**  Requires a unique collection ID.
+
+### List Collections
+
+**GET `/collections`**
+
+*   **Description:** Lists all available collections and their associated systems.
+*   **Example Request:**
+    ```bash
+    curl http://localhost:3000/collections
+    ```
+*   **Response:** A list of collections, each with its ID, systems, and a count of records per system.
+*   **Notes:** Provides a high-level overview of the data stored in Triteia.
 
 ### Save Document
 

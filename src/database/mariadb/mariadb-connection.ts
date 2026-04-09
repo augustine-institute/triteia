@@ -7,7 +7,12 @@ import {
   HistoryOptions,
 } from '../../interfaces';
 import { Collection, CollectionInput, DocumentInput } from '../../schema';
-import { DbConnection, DbDocument, DbEvent } from '../interfaces';
+import {
+  CollectionSummary,
+  DbConnection,
+  DbDocument,
+  DbEvent,
+} from '../interfaces';
 
 export class MariadbConnection implements DbConnection {
   private readonly logger = new Logger(MariadbConnection.name);
@@ -28,6 +33,38 @@ export class MariadbConnection implements DbConnection {
     await this.createDocumentTable(id);
     await this.createEventTable(id);
     return { id };
+  }
+
+  async getCollections(): Promise<CollectionSummary[]> {
+    const rows = await this.conn.query(`
+      SELECT table_name
+      FROM information_schema.tables
+      WHERE table_schema = DATABASE()
+      AND table_name NOT LIKE '%Events'
+    `);
+    const summaries: CollectionSummary[] = [];
+    for (const row of rows) {
+      const collection = row.table_name;
+      try {
+        const counts = await this.conn.query(`
+          SELECT system, count(*) as count
+          FROM \`${collection}\`
+          GROUP BY system
+        `);
+        summaries.push({
+          id: collection,
+          systems: counts.map((c) => ({
+            id: c.system,
+            records: Number(c.count),
+          })),
+        });
+      } catch (err) {
+        this.logger.debug(
+          `Skipping table "${collection}" as it does not appear to be a triteia collection: ${err.message}`,
+        );
+      }
+    }
+    return summaries;
   }
 
   async list(

@@ -31,4 +31,16 @@ describe('AppController', () => {
       expect(health).toEqual(expect.objectContaining({ status: 'ok' }));
     });
   });
+
+  describe('getCollections', () => {
+    it('should return collections', async () => {
+      const appService = (appController as any).appService;
+      appService.getCollections.mockResolvedValue([
+        { id: 'test', systems: [{ id: 'sys', records: 1 }] },
+      ]);
+      const result = await appController.getCollections();
+      expect(result.collections).toHaveLength(1);
+      expect(result.collections[0].id).toBe('test');
+    });
+  });
 });

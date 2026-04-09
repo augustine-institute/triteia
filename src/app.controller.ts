@@ -88,6 +88,23 @@ export class AppController {
     return this.appService.load(ref, options);
   }
 
+  @Get('collections')
+  async getCollections() {
+    const collections = await this.appService.getCollections();
+    return {
+      collections: collections.map((c) => ({
+        id: c.id,
+        systems: c.systems,
+        _links: {
+          self: { href: `/collections/${c.id}` },
+        },
+      })),
+      _links: {
+        self: { href: '/collections' },
+      },
+    };
+  }
+
   @Post('collections')
   async initialize(@Body() data: CollectionInput): Promise<Collection> {
     if (!data?.id) {

@@ -13,8 +13,15 @@ import {
 import { DbDocument } from './db-document.interface';
 import { DbEvent } from './db-event.interface';
 
+export interface CollectionSummary {
+  id: string;
+  systems: { id: string; records: number }[];
+}
+
 export interface DbConnection {
   initialize(collection: CollectionInput): Promise<Collection>;
+
+  getCollections(): Promise<CollectionSummary[]>;
 
   list(
     collection: string,
