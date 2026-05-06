@@ -34,6 +34,23 @@ type Query {
     pageToken: String
     pageSize: Int
     asc: Boolean
+    before: Date
+    after: Date
+  ): HistoryResponse!
+
+  "Search history over a date range and/or with specific attributes"
+  searchHistory(
+    collection: String!
+    system: String
+    globalId: String
+    globalIdPrefix: String
+    name: String
+    namePrefix: String
+    before: Date
+    after: Date
+    pageToken: Int
+    pageSize: Int
+    asc: Boolean
   ): HistoryResponse!
 }
 

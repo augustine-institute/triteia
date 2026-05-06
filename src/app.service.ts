@@ -10,6 +10,7 @@ import {
   DeleteOptions,
   LoadOptions,
   HistoryOptions,
+  SearchHistoryOptions,
   Ref,
 } from './interfaces';
 import {
@@ -102,7 +103,11 @@ export class AppService {
         : await conn.create(ref.collection, docInput);
 
       // calculate diff and save the event if something happened
-      let event = this.generateEvent(existing, dbDocument, eventInput || undefined);
+      let event = this.generateEvent(
+        existing,
+        dbDocument,
+        eventInput || undefined,
+      );
       const significant = event.changes.length || event.name;
       if (significant) {
         event = await conn.createEvent(ref, event);
@@ -150,6 +155,19 @@ export class AppService {
       options,
     );
     return { events, nextPageToken };
+  }
+
+  async searchHistory(
+    collection: string,
+    globalId?: string,
+    options?: SearchHistoryOptions,
+  ): Promise<HistoryResponse> {
+    const [events, nextPageToken] = await this.database.searchHistory(
+      collection,
+      globalId,
+      options,
+    );
+    return { events, nextPageToken: nextPageToken?.toString() };
   }
 
   /** List records which share this record's global id. */

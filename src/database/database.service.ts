@@ -3,9 +3,20 @@ import {
   InternalServerErrorException,
   Logger,
 } from '@nestjs/common';
-import { Ref, ListOptions, DeleteOptions, HistoryOptions } from '../interfaces';
+import {
+  Ref,
+  ListOptions,
+  DeleteOptions,
+  HistoryOptions,
+  SearchHistoryOptions,
+} from '../interfaces';
 import { Collection, CollectionInput, DocumentInput } from '../schema';
-import { CollectionSummary, DbConnection, DbDocument, DbEvent } from './interfaces';
+import {
+  CollectionSummary,
+  DbConnection,
+  DbDocument,
+  DbEvent,
+} from './interfaces';
 
 @Injectable()
 export abstract class DatabaseService implements DbConnection {
@@ -96,6 +107,16 @@ export abstract class DatabaseService implements DbConnection {
   ): Promise<[DbEvent[], string?]> {
     return this.withTransaction((conn) => {
       return conn.loadHistory(ref, options);
+    });
+  }
+
+  async searchHistory(
+    collection: string,
+    globalId?: string,
+    options?: SearchHistoryOptions,
+  ): Promise<[DbEvent[], number?]> {
+    return this.withTransaction((conn) => {
+      return conn.searchHistory(collection, globalId, options);
     });
   }
 

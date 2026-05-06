@@ -5,6 +5,7 @@ import {
   ListOptions,
   DeleteOptions,
   HistoryOptions,
+  SearchHistoryOptions,
 } from '../../interfaces';
 import { Collection, CollectionInput, DocumentInput } from '../../schema';
 import {
@@ -191,6 +192,15 @@ export class PostgresConnection implements DbConnection {
       conditions.push(`at ${options?.asc ? '>' : '<'} $${params.length}`);
     }
 
+    if (options?.after) {
+      params.push(options.after);
+      conditions.push(`at > $${params.length}`);
+    }
+    if (options?.before) {
+      params.push(options.before);
+      conditions.push(`at < $${params.length}`);
+    }
+
     const { rows } = await this.conn.query(
       `SELECT *
        FROM ${this.conn.escapeIdentifier(`${collection}Events`)}
@@ -200,6 +210,65 @@ export class PostgresConnection implements DbConnection {
       params,
     );
     return [rows, rows[pageSize - 1]?.at];
+  }
+
+  async searchHistory(
+    collection: string,
+    globalId?: string,
+    options?: SearchHistoryOptions,
+  ): Promise<[DbEvent[], number?]> {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    const effectiveGlobalId = globalId || options?.globalId;
+    if (effectiveGlobalId) {
+      params.push(effectiveGlobalId);
+      conditions.push(`d."globalId" = $${params.length}`);
+    } else if (options?.globalIdPrefix) {
+      const escaped = options.globalIdPrefix.replace(/[%_\\]/g, '\\$&');
+      params.push(`${escaped}%`);
+      conditions.push(`d."globalId" LIKE $${params.length}`);
+    }
+
+    if (options?.system) {
+      params.push(options.system);
+      conditions.push(`d.system = $${params.length}`);
+    }
+
+    if (options?.name) {
+      params.push(options.name);
+      conditions.push(`d.name = $${params.length}`);
+    } else if (options?.namePrefix) {
+      const escaped = options.namePrefix.replace(/[%_\\]/g, '\\$&');
+      params.push(`${escaped}%`);
+      conditions.push(`d.name LIKE $${params.length}`);
+    }
+
+    if (options?.after) {
+      params.push(options.after);
+      conditions.push(`d."updatedAt" > $${params.length}`);
+      conditions.push(`e.at > $${params.length}`);
+    }
+    if (options?.before) {
+      params.push(options.before);
+      conditions.push(`e.at < $${params.length}`);
+    }
+
+    const pageSize = Number(options?.pageSize || 100);
+    const pageToken = Number(options?.pageToken || 0);
+
+    const { rows } = await this.conn.query(
+      `SELECT e.*
+       FROM ${this.conn.escapeIdentifier(`${collection}Events`)} e
+       INNER JOIN ${this.conn.escapeIdentifier(collection)} d
+         ON e.system = d.system AND e.id = d.id
+       ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
+       ORDER BY e.at ${options?.asc ? 'ASC' : 'DESC'}
+       OFFSET ${pageToken}
+       LIMIT ${pageSize}`,
+      params,
+    );
+    return [rows, rows.length === pageSize ? pageSize + pageToken : undefined];
   }
 
   async listRelated(

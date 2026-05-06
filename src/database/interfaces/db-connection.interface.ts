@@ -3,6 +3,7 @@ import {
   ListOptions,
   DeleteOptions,
   HistoryOptions,
+  SearchHistoryOptions,
 } from '../../interfaces';
 import {
   Collection,
@@ -35,6 +36,12 @@ export interface DbConnection {
     ref: Ref,
     options?: HistoryOptions,
   ): Promise<[DbEvent[], string?]>;
+
+  searchHistory(
+    collection: string,
+    globalId?: string,
+    options?: SearchHistoryOptions,
+  ): Promise<[DbEvent[], number?]>;
 
   listRelated(
     ref: Ref,

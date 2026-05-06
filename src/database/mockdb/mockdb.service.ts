@@ -4,6 +4,7 @@ import {
   ListOptions,
   DeleteOptions,
   HistoryOptions,
+  SearchHistoryOptions,
 } from '../../interfaces';
 import {
   ChangeOp,
@@ -93,6 +94,24 @@ export class MockdbService extends DatabaseService {
           op: ChangeOp.add,
           path: '/name',
           value: `mock ${ref.collection}`,
+        },
+      ],
+    };
+    return [[event], undefined];
+  }
+
+  async searchHistory(
+    collection: string,
+    globalId?: string,
+    options?: SearchHistoryOptions,
+  ): Promise<[DbEvent[], number?]> {
+    const event: DbEvent = {
+      at: new Date(),
+      changes: [
+        {
+          op: ChangeOp.add,
+          path: '/name',
+          value: `mock ${collection}`,
         },
       ],
     };

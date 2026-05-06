@@ -18,7 +18,13 @@ import {
 } from '@nestjs/terminus';
 import { AppHealthIndicator } from './app.health';
 import { AppService } from './app.service';
-import { Ref, JsonPatch, HistoryOptions, ListOptions } from './interfaces';
+import {
+  Ref,
+  JsonPatch,
+  HistoryOptions,
+  SearchHistoryOptions,
+  ListOptions,
+} from './interfaces';
 import {
   Collection,
   CollectionInput,
@@ -183,5 +189,19 @@ export class AppController {
     @Query() options?: HistoryOptions,
   ): Promise<HistoryResponse> {
     return await this.appService.loadHistory(ref, options);
+  }
+
+  /** Search history of records. */
+  @Get('history/:collection/:system?')
+  async searchHistory(
+    @Param('collection') collection: string,
+    @Param('system') system?: string,
+    @Query() query?: SearchHistoryOptions,
+  ): Promise<HistoryResponse> {
+    const { globalId, ...options } = query ?? {};
+    return await this.appService.searchHistory(collection, globalId, {
+      system,
+      ...options,
+    });
   }
 }

@@ -36,6 +36,9 @@ curl localhost:3000/collections/users/somewhere/12345
 # load a record's history of changes
 curl localhost:3000/history/users/somewhere/12345
 
+# search history of changes across records
+curl "localhost:3000/history/users/somewhere?after=2024-01-01&before=2024-12-31"
+
 # load records by global id and system name
 curl localhost:3000/collections/users/somewhere?globalId=4ebc7386-f87b-4e9a-8592-f7b40977d119
 
@@ -78,6 +81,7 @@ curl "localhost:3000/collections/users?createdAfter=2024-01-01&createdBefore=202
 | GET    | `/collections/:collection/:system/:id/content`            | Load content only                               |
 | PUT    | `/collections/:collection/:system/:id/content`            | Save content only                               |
 | GET    | `/collections/:collection/:system/:id/related/:reqSystem?`| List related documents                          |
+| GET    | `/history/:collection/:system?`                           | Search event history                            |
 | GET    | `/history/:collection/:system/:id`                        | Retrieve full event history                     |
 
 ## Health Check Endpoint
@@ -263,6 +267,31 @@ curl "localhost:3000/collections/users?createdAfter=2024-01-01&createdBefore=202
     *   `deleted` (optional, query parameter): Whether to include deleted documents (boolean).
 *   **Response:** An array of `Document` objects.
 
+### Search History
+
+**GET `/history/:collection/:system?`**
+
+*   **Description:** Searches the event history across multiple documents within a collection. Supports filtering by various attributes and date ranges.
+*   **Parameters:**
+    *   `collection` (required): The name of the collection.
+    *   `system` (optional): A system to filter by.
+*   **Query Parameters (Filtering):**
+    *   `globalId`: Exact match for global ID.
+    *   `globalIdPrefix`: Search for global IDs starting with this value.
+    *   `name`: Exact match for name.
+    *   `namePrefix`: Search for names starting with this value.
+    *   `before`: Upper bound for the event timestamp.
+    *   `after`: Lower bound for the event timestamp.
+*   **Query Parameters (Pagination):**
+    *   `pageSize`: Number of events to return (default 100).
+    *   `pageToken`: Offset for the next page.
+    *   `asc`: Sort events in ascending order (boolean).
+*   **Example Request:**
+    ```bash
+    curl "http://localhost:3000/history/products?after=2024-01-01&globalIdPrefix=sku-"
+    ```
+*   **Response:** A `HistoryResponse` object.
+
 ### Load History
 
 **GET `/history/:collection/:system/:id`**
@@ -275,6 +304,8 @@ curl "localhost:3000/collections/users?createdAfter=2024-01-01&createdBefore=202
     *   `page` (optional, query parameter):  Page number for pagination.
     *   `pageSize` (optional, query parameter): Number of events per page.
     *   `asc` (optional, query parameter): Sort events in ascending order (boolean).
+    *   `before` (optional, query parameter): Upper bound for the event timestamp.
+    *   `after` (optional, query parameter): Lower bound for the event timestamp.
 *   **Response:** A `HistoryResponse` object.
 
 ## Development

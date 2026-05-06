@@ -11,6 +11,7 @@ import { AppService } from './app.service';
 import {
   DeleteOptions,
   HistoryOptions,
+  SearchHistoryOptions,
   ListOptions,
   LoadOptions,
   Ref,
@@ -57,6 +58,16 @@ export class AppResolver {
   ): Promise<HistoryResponse> {
     this.logger.debug(`history: ${JSON.stringify({ uri, options })}`);
     return this.appService.loadHistory(this.parseUri(uri), options);
+  }
+
+  @Query()
+  async searchHistory(
+    @Args() { collection, globalId, ...options }: SearchHistoryArgs,
+  ): Promise<HistoryResponse> {
+    this.logger.debug(
+      `searchHistory: ${JSON.stringify({ collection, globalId, options })}`,
+    );
+    return this.appService.searchHistory(collection, globalId, options);
   }
 
   @Mutation()
@@ -129,4 +140,8 @@ interface HistoryArgs extends HistoryOptions {
 }
 interface DeleteArgs extends DeleteOptions {
   uri: string;
+}
+interface SearchHistoryArgs extends SearchHistoryOptions {
+  collection: string;
+  globalId?: string;
 }

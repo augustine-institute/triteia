@@ -5,6 +5,7 @@ import {
   ListOptions,
   DeleteOptions,
   HistoryOptions,
+  SearchHistoryOptions,
 } from '../../interfaces';
 import { Collection, CollectionInput, DocumentInput } from '../../schema';
 import {
@@ -199,6 +200,15 @@ export class MariadbConnection implements DbConnection {
       params.push(options.pageToken);
     }
 
+    if (options?.after) {
+      conditions.push('at > ?');
+      params.push(options.after);
+    }
+    if (options?.before) {
+      conditions.push('at < ?');
+      params.push(options.before);
+    }
+
     const results = await this.conn.query(
       `SELECT *
        FROM ${this.conn.escapeId(`${collection}Events`)}
@@ -208,6 +218,66 @@ export class MariadbConnection implements DbConnection {
       params,
     );
     return [results, results?.[pageSize - 1]?.at];
+  }
+
+  async searchHistory(
+    collection: string,
+    globalId?: string,
+    options?: SearchHistoryOptions,
+  ): Promise<[DbEvent[], number?]> {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    const effectiveGlobalId = globalId || options?.globalId;
+    if (effectiveGlobalId) {
+      conditions.push('d.globalId = ?');
+      params.push(effectiveGlobalId);
+    } else if (options?.globalIdPrefix) {
+      conditions.push('d.globalId LIKE ?');
+      params.push(`${options.globalIdPrefix.replace(/[%_\\]/g, '\\$&')}%`);
+    }
+
+    if (options?.system) {
+      conditions.push('d.system = ?');
+      params.push(options.system);
+    }
+
+    if (options?.name) {
+      conditions.push('d.name = ?');
+      params.push(options.name);
+    } else if (options?.namePrefix) {
+      conditions.push('d.name LIKE ?');
+      params.push(`${options.namePrefix.replace(/[%_\\]/g, '\\$&')}%`);
+    }
+
+    if (options?.after) {
+      conditions.push('d.updatedAt > ?');
+      params.push(options.after);
+      conditions.push('e.at > ?');
+      params.push(options.after);
+    }
+    if (options?.before) {
+      conditions.push('e.at < ?');
+      params.push(options.before);
+    }
+
+    const pageSize = Number(options?.pageSize || 100);
+    const pageToken = Number(options?.pageToken || 0);
+
+    const results = await this.conn.query(
+      `SELECT e.*
+       FROM ${this.conn.escapeId(`${collection}Events`)} e
+       INNER JOIN ${this.conn.escapeId(collection)} d
+         ON e.system = d.system AND e.id = d.id
+       ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
+       ORDER BY e.at ${options?.asc ? 'ASC' : 'DESC'}
+       LIMIT ${pageToken},${pageSize}`,
+      params,
+    );
+    return [
+      results,
+      results?.length === pageSize ? pageSize + pageToken : undefined,
+    ];
   }
 
   async listRelated(
