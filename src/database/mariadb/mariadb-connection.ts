@@ -7,7 +7,12 @@ import {
   HistoryOptions,
   SearchHistoryOptions,
 } from '../../interfaces';
-import { Collection, CollectionInput, DocumentInput } from '../../schema';
+import {
+  Collection,
+  CollectionInput,
+  DocumentInput,
+  Event,
+} from '../../schema';
 import {
   CollectionSummary,
   DbConnection,
@@ -223,8 +228,8 @@ export class MariadbConnection implements DbConnection {
   async searchHistory(
     collection: string,
     globalId?: string,
-    options?: SearchHistoryOptions,
-  ): Promise<[DbEvent[], number?]> {
+    options?: SearchHistoryOptions & { updatedAfter?: string },
+  ): Promise<[DbEvent[], string?]> {
     const conditions: string[] = [];
     const params: unknown[] = [];
 
@@ -250,9 +255,13 @@ export class MariadbConnection implements DbConnection {
       params.push(`${options.namePrefix.replace(/[%_\\]/g, '\\$&')}%`);
     }
 
-    if (options?.after) {
+    const updatedAfter = options?.updatedAfter || options?.after;
+    if (updatedAfter) {
       conditions.push('d.updatedAt > ?');
-      params.push(options.after);
+      params.push(updatedAfter);
+    }
+
+    if (options?.after) {
       conditions.push('e.at > ?');
       params.push(options.after);
     }
@@ -276,7 +285,7 @@ export class MariadbConnection implements DbConnection {
     );
     return [
       results,
-      results?.length === pageSize ? pageSize + pageToken : undefined,
+      results?.length === pageSize ? String(pageSize + pageToken) : undefined,
     ];
   }
 
@@ -374,7 +383,7 @@ export class MariadbConnection implements DbConnection {
     return data;
   }
 
-  async createEvent(ref: Ref, event: DbEvent): Promise<DbEvent> {
+  async createEvent(ref: Ref, event: Event | DbEvent): Promise<DbEvent> {
     const { collection, system, id } = ref;
     const data = {
       system,

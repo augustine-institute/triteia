@@ -24,6 +24,8 @@ import {
   HistoryOptions,
   SearchHistoryOptions,
   ListOptions,
+  ReplayHistoryOptions,
+  ReplaySearchHistoryOptions,
 } from './interfaces';
 import {
   Collection,
@@ -191,6 +193,19 @@ export class AppController {
     return await this.appService.loadHistory(ref, options);
   }
 
+  @Post('history/:collection/:system/:id[:]replay')
+  async replayHistory(
+    @Param() ref: Ref,
+    @Query('delay') delay?: number,
+    @Query() options?: ReplayHistoryOptions,
+  ): Promise<{ replayed: number }> {
+    return await this.appService.replayHistory(
+      ref,
+      delay ? Number(delay) : undefined,
+      options,
+    );
+  }
+
   /** Search history of records. */
   @Get('history/:collection/:system?')
   async searchHistory(
@@ -203,5 +218,21 @@ export class AppController {
       system,
       ...options,
     });
+  }
+
+  @Post('history/:collection/:system?[:]replay')
+  async replaySearchHistory(
+    @Param('collection') collection: string,
+    @Param('system') system?: string,
+    @Query('delay') delay?: number,
+    @Query() query?: ReplaySearchHistoryOptions,
+  ): Promise<{ replayed: number }> {
+    const { globalId, ...options } = query ?? {};
+    return await this.appService.replaySearchHistory(
+      collection,
+      globalId,
+      { system, ...options },
+      delay ? Number(delay) : undefined,
+    );
   }
 }

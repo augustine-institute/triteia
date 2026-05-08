@@ -11,6 +11,7 @@ import {
   Collection,
   CollectionInput,
   DocumentInput,
+  Event,
 } from '../../schema';
 import {
   CollectionSummary,
@@ -88,6 +89,8 @@ export class MockdbService extends DatabaseService {
     options?: HistoryOptions,
   ): Promise<[DbEvent[], string?]> {
     const event: DbEvent = {
+      system: ref.system,
+      id: ref.id,
       at: new Date(),
       changes: [
         {
@@ -103,9 +106,11 @@ export class MockdbService extends DatabaseService {
   async searchHistory(
     collection: string,
     globalId?: string,
-    options?: SearchHistoryOptions,
-  ): Promise<[DbEvent[], number?]> {
+    options?: SearchHistoryOptions & { updatedAfter?: string },
+  ): Promise<[DbEvent[], string?]> {
     const event: DbEvent = {
+      system: options?.system || 'mock-system',
+      id: 'mock-1234',
       at: new Date(),
       changes: [
         {
@@ -170,8 +175,13 @@ export class MockdbService extends DatabaseService {
     };
   }
 
-  async createEvent(ref: Ref, event: DbEvent): Promise<DbEvent> {
-    return event;
+  async createEvent(ref: Ref, event: Event | DbEvent): Promise<DbEvent> {
+    return {
+      ...event,
+      system: ref.system,
+      id: ref.id,
+      at: new Date(),
+    };
   }
 
   async withConnection<T>(

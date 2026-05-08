@@ -48,7 +48,7 @@ type Query {
     namePrefix: String
     before: Date
     after: Date
-    pageToken: Int
+    pageToken: String
     pageSize: Int
     asc: Boolean
   ): HistoryResponse!

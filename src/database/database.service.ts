@@ -113,8 +113,8 @@ export abstract class DatabaseService implements DbConnection {
   async searchHistory(
     collection: string,
     globalId?: string,
-    options?: SearchHistoryOptions,
-  ): Promise<[DbEvent[], number?]> {
+    options?: SearchHistoryOptions & { updatedAfter?: string },
+  ): Promise<[DbEvent[], string?]> {
     return this.withTransaction((conn) => {
       return conn.searchHistory(collection, globalId, options);
     });

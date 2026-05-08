@@ -9,7 +9,7 @@ import {
   Collection,
   CollectionInput,
   DocumentInput,
-  Change,
+  Event,
 } from '../../schema';
 import { DbDocument } from './db-document.interface';
 import { DbEvent } from './db-event.interface';
@@ -40,8 +40,8 @@ export interface DbConnection {
   searchHistory(
     collection: string,
     globalId?: string,
-    options?: SearchHistoryOptions,
-  ): Promise<[DbEvent[], number?]>;
+    options?: SearchHistoryOptions & { updatedAfter?: string },
+  ): Promise<[DbEvent[], string?]>;
 
   listRelated(
     ref: Ref,
@@ -52,7 +52,7 @@ export interface DbConnection {
 
   update(ref: Ref, document: DocumentInput): Promise<DbDocument>;
 
-  createEvent(ref: Ref, event: DbEvent): Promise<DbEvent>;
+  createEvent(ref: Ref, event: Event | DbEvent): Promise<DbEvent>;
 
   delete(ref: Ref, options?: DeleteOptions): Promise<DbDocument>;
 }

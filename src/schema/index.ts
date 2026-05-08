@@ -87,7 +87,7 @@ export abstract class IQuery {
 
     abstract history(uri: string, pageToken?: Nullable<string>, pageSize?: Nullable<number>, asc?: Nullable<boolean>, before?: Nullable<Date>, after?: Nullable<Date>): HistoryResponse | Promise<HistoryResponse>;
 
-    abstract searchHistory(collection: string, system?: Nullable<string>, globalId?: Nullable<string>, globalIdPrefix?: Nullable<string>, name?: Nullable<string>, namePrefix?: Nullable<string>, before?: Nullable<Date>, after?: Nullable<Date>, pageToken?: Nullable<number>, pageSize?: Nullable<number>, asc?: Nullable<boolean>): HistoryResponse | Promise<HistoryResponse>;
+    abstract searchHistory(collection: string, system?: Nullable<string>, globalId?: Nullable<string>, globalIdPrefix?: Nullable<string>, name?: Nullable<string>, namePrefix?: Nullable<string>, before?: Nullable<Date>, after?: Nullable<Date>, pageToken?: Nullable<string>, pageSize?: Nullable<number>, asc?: Nullable<boolean>): HistoryResponse | Promise<HistoryResponse>;
 }
 
 export class ListResponse {

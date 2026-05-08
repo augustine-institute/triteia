@@ -83,6 +83,8 @@ curl "localhost:3000/collections/users?createdAfter=2024-01-01&createdBefore=202
 | GET    | `/collections/:collection/:system/:id/related/:reqSystem?`| List related documents                          |
 | GET    | `/history/:collection/:system?`                           | Search event history                            |
 | GET    | `/history/:collection/:system/:id`                        | Retrieve full event history                     |
+| POST   | `/history/:collection/:system/:id[:]replay`               | Replay full event history                       |
+| POST   | `/history/:collection/:system?[:]replay`                  | Replay searched event history                   |
 
 ## Health Check Endpoint
 
@@ -307,6 +309,50 @@ curl "localhost:3000/collections/users?createdAfter=2024-01-01&createdBefore=202
     *   `before` (optional, query parameter): Upper bound for the event timestamp.
     *   `after` (optional, query parameter): Lower bound for the event timestamp.
 *   **Response:** A `HistoryResponse` object.
+
+### Replay History
+
+**POST `/history/:collection/:system/:id[:]replay`**
+
+*   **Description:** Emits past events for a specific document. **Warning: This endpoint can cause significant performance issues and resource exhaustion if a large volume of historical events are replayed at once.**
+*   **Parameters:**
+    *   `collection` (required): The name of the collection.
+    *   `system` (required): The system of the document.
+    *   `id` (required): The ID of the document.
+*   **Query Parameters:**
+    *   `delay` (optional): Delay between replayed events in milliseconds.
+    *   `page` (optional): Page number for pagination.
+    *   `pageSize` (optional): Number of events per page.
+    *   `asc` (optional): Sort events in ascending order (boolean).
+    *   `before` (optional): Upper bound for the event timestamp.
+    *   `after` (optional): Lower bound for the event timestamp.
+*   **Example Request:**
+    ```bash
+    curl -X POST "http://localhost:3000/history/products/inventory/123:replay?after=2026-01-01&delay=100"
+    ```
+*   **Response:** Specifies the number of events replayed (`{ replayed: number }`).
+
+### Replay Search History
+
+**POST `/history/:collection/:system?[:]replay`**
+
+*   **Description:** Emits past events across multiple documents within a collection based on search criteria. **Warning: This endpoint can cause significant performance issues and resource exhaustion if a large volume of historical events are replayed at once.**
+*   **Parameters:**
+    *   `collection` (required): The name of the collection.
+    *   `system` (optional): A system to filter by.
+*   **Query Parameters:**
+    *   `delay` (optional): Delay between replayed events in milliseconds.
+    *   `globalId` (optional): Exact match for global ID.
+    *   `globalIdPrefix` (optional): Search for global IDs starting with this value.
+    *   `name` (optional): Exact match for name.
+    *   `namePrefix` (optional): Search for names starting with this value.
+    *   `before` (optional): Upper bound for the event timestamp.
+    *   `after` (optional): Lower bound for the event timestamp.
+*   **Example Request:**
+    ```bash
+    curl -X POST "http://localhost:3000/history/products:replay?after=2026-01-01&delay=100"
+    ```
+*   **Response:** Specifies the number of events replayed (`{ replayed: number }`).
 
 ## Development
 

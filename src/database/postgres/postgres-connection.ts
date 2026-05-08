@@ -7,7 +7,12 @@ import {
   HistoryOptions,
   SearchHistoryOptions,
 } from '../../interfaces';
-import { Collection, CollectionInput, DocumentInput } from '../../schema';
+import {
+  Collection,
+  CollectionInput,
+  DocumentInput,
+  Event,
+} from '../../schema';
 import {
   CollectionSummary,
   DbConnection,
@@ -215,8 +220,8 @@ export class PostgresConnection implements DbConnection {
   async searchHistory(
     collection: string,
     globalId?: string,
-    options?: SearchHistoryOptions,
-  ): Promise<[DbEvent[], number?]> {
+    options?: SearchHistoryOptions & { updatedAfter?: string },
+  ): Promise<[DbEvent[], string?]> {
     const conditions: string[] = [];
     const params: unknown[] = [];
 
@@ -244,9 +249,14 @@ export class PostgresConnection implements DbConnection {
       conditions.push(`d.name LIKE $${params.length}`);
     }
 
+    const updatedAfter = options?.updatedAfter || options?.after;
+    if (updatedAfter) {
+      params.push(updatedAfter);
+      conditions.push(`d."updatedAt" > $${params.length}`);
+    }
+
     if (options?.after) {
       params.push(options.after);
-      conditions.push(`d."updatedAt" > $${params.length}`);
       conditions.push(`e.at > $${params.length}`);
     }
     if (options?.before) {
@@ -268,7 +278,10 @@ export class PostgresConnection implements DbConnection {
        LIMIT ${pageSize}`,
       params,
     );
-    return [rows, rows.length === pageSize ? pageSize + pageToken : undefined];
+    return [
+      rows,
+      rows.length === pageSize ? String(pageSize + pageToken) : undefined,
+    ];
   }
 
   async listRelated(
@@ -369,7 +382,7 @@ export class PostgresConnection implements DbConnection {
     return data;
   }
 
-  async createEvent(ref: Ref, event: DbEvent): Promise<DbEvent> {
+  async createEvent(ref: Ref, event: Event | DbEvent): Promise<DbEvent> {
     const { collection, system, id } = ref;
     const data = {
       system,

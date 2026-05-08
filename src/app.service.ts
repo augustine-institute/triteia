@@ -11,6 +11,8 @@ import {
   LoadOptions,
   HistoryOptions,
   SearchHistoryOptions,
+  ReplayHistoryOptions,
+  ReplaySearchHistoryOptions,
   Ref,
 } from './interfaces';
 import {
@@ -67,7 +69,8 @@ export class AppService {
     const document = await this.database.load(ref, options?.deleted);
     if (options?.at) {
       // note: this does not get metadata at that time (id, globalId, etc)
-      document.content = await this.loadContentAt(ref, options.at);
+      const state = await this.loadContentAt(ref, options.at);
+      return this.fromDbDocument(ref.collection, { ...document, ...state });
     }
     return this.fromDbDocument(ref.collection, document);
   }
@@ -170,6 +173,234 @@ export class AppService {
     return { events, nextPageToken: nextPageToken?.toString() };
   }
 
+  async replayHistory(
+    ref: Ref,
+    delay?: number,
+    options?: ReplayHistoryOptions,
+  ): Promise<{ replayed: number }> {
+    const { after, ...historyOptions } = options || {};
+    const afterDate = after ? new Date(after) : undefined;
+
+    const doc = await this.database.load(ref, true);
+    let content: AnyRecord = {};
+
+    let deletedEmitted = !doc.deletedAt;
+    let replayed = 0;
+
+    let events: DbEvent[] | undefined;
+    let nextPageToken: string | undefined;
+    let isFirstEvent = true;
+    while (events === undefined || nextPageToken) {
+      [events, nextPageToken] = await this.database.loadHistory(ref, {
+        ...historyOptions,
+        asc: true,
+        pageToken: nextPageToken,
+      });
+
+      for (const event of events) {
+        // emit a deleted event if the record was deleted before this event
+        if (!deletedEmitted && doc.deletedAt && doc.deletedAt < event.at) {
+          if (!afterDate || doc.deletedAt >= afterDate) {
+            const document = this.fromDbDocument(ref.collection, {
+              ...doc,
+              content,
+              updatedAt: doc.deletedAt,
+            });
+            this.appEvents.emit('document', { op: 'deleted', document });
+            replayed++;
+            if (delay && delay > 0) {
+              await new Promise((resolve) => setTimeout(resolve, delay));
+            }
+          }
+          deletedEmitted = true;
+        }
+
+        content = jsonpatch.applyPatch(
+          content,
+          jsonpatch.deepClone(event.changes) as jsonpatch.Operation[],
+          true,
+          false,
+        ).newDocument;
+
+        if (!afterDate || event.at >= afterDate) {
+          // emit an update event with the content at that time
+          // note: this does not get metadata at that time (id, globalId, etc)
+          const document = this.fromDbDocument(ref.collection, {
+            ...doc,
+            content,
+            updatedAt: event.at,
+            deletedAt:
+              doc.deletedAt && doc.deletedAt < event.at ? doc.deletedAt : null,
+            event,
+          });
+          this.appEvents.emit('document', {
+            op: isFirstEvent ? 'created' : 'updated',
+            document,
+          });
+          replayed++;
+          if (delay && delay > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delay));
+          }
+        }
+        isFirstEvent = false;
+      }
+    }
+
+    // emit a deleted event if the record was deleted but we haven't emitted it yet
+    if (
+      !deletedEmitted &&
+      doc.deletedAt &&
+      (!afterDate || doc.deletedAt >= afterDate)
+    ) {
+      const document = this.fromDbDocument(ref.collection, {
+        ...doc,
+        content,
+        updatedAt: doc.deletedAt,
+      });
+      this.appEvents.emit('document', { op: 'deleted', document });
+      replayed++;
+    }
+
+    return { replayed };
+  }
+
+  async replaySearchHistory(
+    collection: string,
+    globalId?: string,
+    options?: ReplaySearchHistoryOptions,
+    delay?: number,
+  ): Promise<{ replayed: number }> {
+    const contents = new Map<string, AnyRecord>();
+    const { after, ...historyOptions } = options || {};
+    const afterDate = after ? new Date(after) : undefined;
+    let replayed = 0;
+
+    const [docs] = await this.database.list(collection, globalId, {
+      ...historyOptions,
+      withContent: false,
+      pageSize: 1000,
+    });
+    const docMap = new Map(docs.map((doc) => [`${doc.system}/${doc.id}`, doc]));
+
+    const pendingDeletes = docs
+      .filter(
+        (doc): doc is DbDocument & { deletedAt: Date } =>
+          doc.deletedAt !== undefined,
+      )
+      .sort((a, b) => (a.deletedAt < b.deletedAt ? -1 : 1));
+
+    let events: DbEvent[] | undefined;
+    let nextPageToken: string | undefined;
+    while (events === undefined || nextPageToken) {
+      [events, nextPageToken] = await this.database.searchHistory(
+        collection,
+        globalId,
+        {
+          ...historyOptions,
+          updatedAfter: after,
+          asc: true,
+          pageToken: nextPageToken,
+        },
+      );
+
+      for (const event of events) {
+        const { system, id } = event;
+        const key = `${system}/${id}`;
+
+        let doc = docMap.get(key);
+        if (!doc) {
+          this.logger.warn(
+            `Loading document that wasn't preloaded for replay: ${collection}/${system}/${id}`,
+          );
+          doc = await this.database.load({ collection, system, id }, true);
+          docMap.set(key, doc);
+
+          if (doc.deletedAt) {
+            const deletedDoc = doc as DbDocument & { deletedAt: Date }; // ts type fix
+            // insert into pending deletes in the correct position
+            const index = pendingDeletes.findIndex(
+              (d) => d.deletedAt > deletedDoc.deletedAt,
+            );
+            if (index === -1) {
+              pendingDeletes.push(deletedDoc);
+            } else {
+              pendingDeletes.splice(index, 0, deletedDoc);
+            }
+          }
+        }
+
+        // emit any pending deletes that should happen before this event
+        while (
+          pendingDeletes.length > 0 &&
+          pendingDeletes[0].deletedAt < event.at
+        ) {
+          const deletedDoc = pendingDeletes.shift();
+          if (deletedDoc && (!afterDate || deletedDoc.deletedAt >= afterDate)) {
+            const key = `${deletedDoc.system}/${deletedDoc.id}`;
+            const document = this.fromDbDocument(collection, {
+              ...deletedDoc,
+              content: contents.get(key) || {},
+              updatedAt: deletedDoc.deletedAt,
+            });
+            this.appEvents.emit('document', { op: 'deleted', document });
+            replayed++;
+            if (delay && delay > 0) {
+              await new Promise((resolve) => setTimeout(resolve, delay));
+            }
+          }
+        }
+
+        const isFirstEvent = !contents.has(key);
+
+        const content = jsonpatch.applyPatch(
+          contents.get(key) || {},
+          jsonpatch.deepClone(event.changes) as jsonpatch.Operation[],
+          true,
+          false,
+        ).newDocument;
+        contents.set(key, content);
+
+        if (!afterDate || event.at >= afterDate) {
+          const document = this.fromDbDocument(collection, {
+            ...doc,
+            content,
+            updatedAt: event.at,
+            event,
+            deletedAt:
+              doc?.deletedAt && doc.deletedAt < event.at ? doc.deletedAt : null,
+          });
+          this.appEvents.emit('document', {
+            op: isFirstEvent ? 'created' : 'updated',
+            document,
+          });
+          replayed++;
+          if (delay && delay > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delay));
+          }
+        }
+      }
+    }
+
+    // emit any remaining pending deletes
+    for (const deletedDoc of pendingDeletes) {
+      if (!afterDate || deletedDoc.deletedAt >= afterDate) {
+        const key = `${deletedDoc.system}/${deletedDoc.id}`;
+        const document = this.fromDbDocument(collection, {
+          ...deletedDoc,
+          content: contents.get(key) || {},
+          updatedAt: deletedDoc.deletedAt,
+        });
+        this.appEvents.emit('document', { op: 'deleted', document });
+        replayed++;
+        if (delay && delay > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      }
+    }
+
+    return { replayed };
+  }
+
   /** List records which share this record's global id. */
   async listRelated(ref: Ref, options?: ListOptions): Promise<ListResponse> {
     const { collection } = ref;
@@ -206,9 +437,13 @@ export class AppService {
   }
 
   /** Load history; then apply in order to determine the state at that time. */
-  private async loadContentAt(ref: Ref, at: string): Promise<AnyRecord> {
+  private async loadContentAt(
+    ref: Ref,
+    at: string,
+  ): Promise<Pick<Document, 'content' | 'event'> & { updatedAt?: Date }> {
     const content: AnyRecord = {};
-    let events: Event[] | undefined;
+    let lastEvent: DbEvent | undefined;
+    let events: DbEvent[] | undefined;
     let nextPageToken: string | undefined;
     while (events === undefined || nextPageToken) {
       [events, nextPageToken] = await this.database.loadHistory(ref, {
@@ -217,12 +452,15 @@ export class AppService {
       });
       for (const event of events) {
         if (event.at.toISOString() > at) {
-          return content;
+          break;
         }
         jsonpatch.applyPatch(content, event.changes as jsonpatch.Operation[]);
+        lastEvent = event;
       }
     }
-    return content;
+    return lastEvent
+      ? { content, event: lastEvent, updatedAt: lastEvent.at }
+      : { content };
   }
 
   /** Compare two documents and generate an event object. */
@@ -230,7 +468,7 @@ export class AppService {
     before: DbDocument | null,
     after: DbDocument,
     input?: EventInput,
-  ): DbEvent {
+  ): Event {
     const changes = jsonpatch.compare(
       before?.content || {},
       after.content || {},
