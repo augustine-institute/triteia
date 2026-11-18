@@ -218,9 +218,12 @@ export class AppService {
     return {
       name: input?.name,
       at:
-        // FIXME this doesn't work with date objects
-        before && before.updatedAt === after.updatedAt
-          ? // no changes including updatedAt; use the current time for a unique `at`
+        // the db doesn't change updatedAt when nothing changed (ex: saving the
+        // same content with an event name), and the last event has that `at`
+        before &&
+        new Date(before.updatedAt).getTime() ===
+          new Date(after.updatedAt).getTime()
+          ? // use the current time for a unique `at`
             new Date()
           : after.updatedAt,
       changes: changes as Change[],

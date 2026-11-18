@@ -115,6 +115,38 @@ describe('AppService', () => {
     expect(result.globalId).toBeUndefined();
   });
 
+  it('should use the current time for named events without changes', async () => {
+    const id = 'mock-1234';
+    const ref = { collection, system, id };
+    const updatedAt = new Date('2026-11-18T20:50:08.740Z');
+    const existing = { ...(await db.load(ref)), updatedAt };
+    // the db leaves updatedAt alone when the row doesn't change
+    dbSpy.load.mockResolvedValueOnce(existing);
+    dbSpy.update.mockResolvedValueOnce({
+      ...existing,
+      updatedAt: new Date(updatedAt),
+    });
+    const { name, content } = existing;
+
+    const before = Date.now();
+    await service.save(ref, {
+      system,
+      id,
+      name,
+      content,
+      event: { name: 'customer.product.created' },
+    });
+
+    const event = dbSpy.createEvent.mock.calls[0][1];
+    expect(event).toEqual(
+      expect.objectContaining({
+        name: 'customer.product.created',
+        changes: [],
+      }),
+    );
+    expect(event.at.getTime()).toBeGreaterThanOrEqual(before);
+  });
+
   it('should not save empty events', async () => {
     const id = 'mock-1234';
     const ref = { collection, system, id };
