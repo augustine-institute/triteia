@@ -31,8 +31,9 @@ import { QueryBooleansPipe } from './query-booleans.pipe';
         JSON: GraphQLJSON,
         JSONObject: GraphQLJSONObject,
       },
-      debug: true,
-      playground: true,
+      // as before with apollo-server 3's `debug: true` and GraphQL Playground
+      includeStacktraceInErrorResponses: true,
+      graphiql: true,
     }),
     DatabaseModule.register(),
     EventsModule,

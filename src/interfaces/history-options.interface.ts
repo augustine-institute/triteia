@@ -28,8 +28,7 @@ export interface ReplayOptions {
 export type ReplayHistoryOptions = ReplayOptions;
 
 export interface ReplaySearchHistoryOptions
-  extends ReplayOptions,
-    RecordFilters {}
+  extends ReplayOptions, RecordFilters {}
 
 /** Internal options to page through records for replay, ordered by (updatedAt, system, id). */
 export interface DbSearchDocumentsOptions extends RecordFilters {

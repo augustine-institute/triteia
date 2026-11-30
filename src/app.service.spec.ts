@@ -50,9 +50,9 @@ describe('AppService', () => {
 
     const result = await service.save(ref, input);
 
-    expect(dbSpy.update).not.toBeCalled();
-    expect(dbSpy.create).toBeCalledWith(collection, input);
-    expect(dbSpy.createEvent).toBeCalledWith(
+    expect(dbSpy.update).not.toHaveBeenCalled();
+    expect(dbSpy.create).toHaveBeenCalledWith(collection, input);
+    expect(dbSpy.createEvent).toHaveBeenCalledWith(
       ref,
       expect.objectContaining({
         changes: expect.arrayContaining([
@@ -89,9 +89,9 @@ describe('AppService', () => {
 
     const result = await service.save(ref, input);
 
-    expect(dbSpy.create).not.toBeCalled();
-    expect(dbSpy.update).toBeCalledWith(ref, input);
-    expect(dbSpy.createEvent).toBeCalledWith(
+    expect(dbSpy.create).not.toHaveBeenCalled();
+    expect(dbSpy.update).toHaveBeenCalledWith(ref, input);
+    expect(dbSpy.createEvent).toHaveBeenCalledWith(
       ref,
       expect.objectContaining({
         changes: expect.arrayContaining([
@@ -189,8 +189,8 @@ describe('AppService', () => {
 
     const result = await service.save(ref, input);
 
-    expect(dbSpy.update).toBeCalledWith(ref, input);
-    expect(dbSpy.createEvent).not.toBeCalled();
+    expect(dbSpy.update).toHaveBeenCalledWith(ref, input);
+    expect(dbSpy.createEvent).not.toHaveBeenCalled();
 
     expect(result.event?.changes).toEqual([]);
   });

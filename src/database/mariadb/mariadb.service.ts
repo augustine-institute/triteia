@@ -6,7 +6,8 @@ import { MariadbConnection } from './mariadb-connection';
 @Injectable()
 export class MariadbService
   extends DatabaseService
-  implements BeforeApplicationShutdown {
+  implements BeforeApplicationShutdown
+{
   protected retryDelay = 20;
   protected CONNECTION_LIMIT = process.env.DB_CONNECTION_LIMIT;
 

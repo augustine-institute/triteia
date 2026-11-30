@@ -176,9 +176,7 @@ export class PostgresConnection implements DbConnection {
   }
 
   private async tableExists(table: string): Promise<boolean> {
-    const {
-      rows,
-    } = await this.conn.query(
+    const { rows } = await this.conn.query(
       'SELECT to_regclass(quote_ident($1)) IS NOT NULL AS exists',
       [table],
     );
@@ -186,9 +184,7 @@ export class PostgresConnection implements DbConnection {
   }
 
   private async isPartitioned(table: string): Promise<boolean> {
-    const {
-      rows,
-    } = await this.conn.query(
+    const { rows } = await this.conn.query(
       `SELECT relkind FROM pg_class WHERE oid = to_regclass(quote_ident($1))`,
       [table],
     );

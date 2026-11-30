@@ -74,7 +74,7 @@ export class AppController {
     ]);
   }
 
-  @Get('collections/:collection/:system?')
+  @Get('collections/:collection{/:system}')
   async list(
     @Param('collection') collection: string,
     @Param('system') system?: string,
@@ -127,7 +127,7 @@ export class AppController {
    *
    * Note: this must be declared before saving to `collections/:collection`, which also matches.
    */
-  @Post('collections/:collection[:]migrate')
+  @Post('collections/:collection\\:migrate')
   async migrate(
     @Param('collection') collection: string,
   ): Promise<CollectionMigration> {
@@ -177,7 +177,7 @@ export class AppController {
   }
 
   /** List records which share this record's global id. */
-  @Get('collections/:collection/:system/:id/related/:reqSystem?')
+  @Get('collections/:collection/:system/:id/related{/:reqSystem}')
   async listRelated(
     @Param() { reqSystem, ...ref }: Ref & { reqSystem: string },
     @Query() options?: { withContent?: boolean; deleted?: boolean },
@@ -206,7 +206,7 @@ export class AppController {
     return await this.appService.loadHistory(ref, options);
   }
 
-  @Post('history/:collection/:system/:id[:]replay')
+  @Post('history/:collection/:system/:id\\:replay')
   async replayHistory(
     @Param() ref: Ref,
     @Query() options?: ReplayHistoryOptions,
@@ -215,7 +215,7 @@ export class AppController {
   }
 
   /** Search history of records. */
-  @Get('history/:collection/:system?')
+  @Get('history/:collection{/:system}')
   async searchHistory(
     @Param('collection') collection: string,
     @Param('system') system?: string,
@@ -228,7 +228,7 @@ export class AppController {
     });
   }
 
-  @Post('history/:collection/:system?[:]replay')
+  @Post('history/:collection{/:system}\\:replay')
   async replaySearchHistory(
     @Param('collection') collection: string,
     @Param('system') system?: string,

@@ -93,7 +93,7 @@ export class MockdbService extends DatabaseService {
 
   async loadHistory(
     ref: Ref,
-    options?: HistoryOptions,
+    _options?: HistoryOptions,
   ): Promise<[DbEvent[], string?]> {
     const event: DbEvent = {
       system: ref.system,

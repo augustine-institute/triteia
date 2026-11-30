@@ -1,10 +1,17 @@
 import { Injectable } from '@nestjs/common';
-import { HealthIndicator, HealthIndicatorResult } from '@nestjs/terminus';
+import {
+  HealthIndicatorResult,
+  HealthIndicatorService,
+} from '@nestjs/terminus';
 
 @Injectable()
-export class AppHealthIndicator extends HealthIndicator {
+export class AppHealthIndicator {
+  constructor(
+    private readonly healthIndicatorService: HealthIndicatorService,
+  ) {}
+
+  /** Healthy as long as the app responds to requests. */
   async isHealthy(): Promise<HealthIndicatorResult> {
-    const isHealthy = true;
-    return this.getStatus('app', isHealthy, {});
+    return this.healthIndicatorService.check('app').up();
   }
 }

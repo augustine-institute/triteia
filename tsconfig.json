@@ -1,11 +1,12 @@
 {
   "$schema": "https://json.schemastore.org/tsconfig",
-  "display": "Node 18",
+  "display": "Node 26",
 
   "compilerOptions": {
-    "lib": ["es2022"],
+    "lib": ["es2024"],
+    "types": ["node", "jest"],
     "module": "commonjs",
-    "target": "es2022",
+    "target": "es2024",
 
     "strict": false,
     "esModuleInterop": true,
@@ -20,7 +21,6 @@
     "strictNullChecks": true,
     "sourceMap": true,
     "outDir": "./dist",
-    "baseUrl": "./",
     "incremental": true
   }
 }

@@ -1,5 +1,4 @@
-import { EventEmitter } from 'promise-events';
-import { StrictEventEmitter } from 'nest-emitter';
+import EventEmitter from 'promise-events';
 import { Document } from '../schema';
 
 export interface AppEventTypes {
@@ -12,7 +11,23 @@ export interface AppEventTypes {
 }
 export type AnyAppEvent = AppEventTypes[keyof AppEventTypes];
 
-// typescript "value" and "type" which allows for dependency injection and strict event types
-export class AppEvents extends EventEmitter {}
-export interface AppEvents
-  extends StrictEventEmitter<EventEmitter, AppEventTypes> {}
+/**
+ * App events, which wait for (and reject with) their async listeners.
+ *
+ * A class so it can be injected, with strict event types.
+ */
+export class AppEvents extends EventEmitter {
+  emit<K extends keyof AppEventTypes>(
+    event: K,
+    payload: AppEventTypes[K],
+  ): Promise<unknown[]> {
+    return super.emit(event, payload);
+  }
+
+  on<K extends keyof AppEventTypes>(
+    event: K,
+    listener: (payload: AppEventTypes[K]) => Promise<unknown>,
+  ): Promise<unknown> {
+    return super.on(event, listener);
+  }
+}

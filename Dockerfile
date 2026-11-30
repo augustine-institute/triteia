@@ -1,4 +1,4 @@
-FROM node:22 as dev
+FROM node:26 AS dev
 
 RUN mkdir -p /srv/app
 WORKDIR /srv/app
@@ -17,13 +17,13 @@ COPY . /srv/app
 
 
 # build production files
-FROM dev as builder
+FROM dev AS builder
 RUN npm run build
-RUN npm prune --production
+RUN npm prune --omit=dev
 
 
 # production/server image
-FROM gcr.io/distroless/nodejs22-debian12
+FROM gcr.io/distroless/nodejs26-debian13
 WORKDIR /srv/app
 EXPOSE 3000
 
