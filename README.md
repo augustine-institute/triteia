@@ -12,7 +12,7 @@ A data storage tool designed to assist with integrations and automation pipeline
 
 ## Deployment Options
 
-[Terraform module for K8s deployment](https://github.com/augustine-institute/triteia/tree/main/tf/k8s)
+[Example Kubernetes deployment with Terraform](docs/kubernetes.md)
 
 
 ## REST Examples

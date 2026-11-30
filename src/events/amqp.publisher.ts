@@ -22,7 +22,14 @@ type AmqpSerializer = (body: unknown) => Message;
 /** Publishes significant events to an AMQP 1.0 compatible broker. */
 @Injectable()
 export class AmqpPublisher implements OnModuleInit, OnModuleDestroy {
-  readonly targetPrefix = process.env.AMQP_TARGET_PREFIX || '/topic/triteia.';
+  /**
+   * Prefix of the target address, followed by `{collection}.{system}.{op}`.
+   *
+   * The default is a RabbitMQ (4.0+) v2 address for the amq.topic exchange,
+   * with `triteia.{collection}.{system}.{op}` as the routing key.
+   */
+  readonly targetPrefix =
+    process.env.AMQP_TARGET_PREFIX || '/exchanges/amq.topic/triteia.';
   readonly messageType = process.env.AMQP_MESSAGE_TYPE || 'json';
   /**
    * Close senders after a certain amount of time in seconds.
@@ -112,7 +119,10 @@ export class AmqpPublisher implements OnModuleInit, OnModuleDestroy {
   }
 
   async emit({ op, document, replay }: AppEventTypes['document']) {
-    const address = `${this.targetPrefix}${document.collection}.${document.system}.${op}`;
+    // address segments are percent-encoded (and decoded by the broker), e.g. for spaces or slashes
+    const address = `${this.targetPrefix}${encodeURIComponent(
+      document.collection,
+    )}.${encodeURIComponent(document.system)}.${op}`;
     const sender = await this.getSender(address);
 
     const message = this.serialize(document);

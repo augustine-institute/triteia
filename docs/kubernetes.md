@@ -1,4 +1,6 @@
-# Terraform for a Triteia Deployment in K8s
+# Deploying to Kubernetes with Terraform
+
+An example deployment using a generic Terraform module for apps in Kubernetes.
 
 ```HCL
 local {
@@ -33,7 +35,7 @@ module "triteia" {
     # send events through RabbitMQ
     #AMQP_HOST          = "rabbit"
     #AMQP_PORT          = "5672"
-    #AMQP_TARGET_PREFIX = "/topic/triteia."
+    #AMQP_TARGET_PREFIX = "/exchanges/amq.topic/triteia."
   }
   secrets = {
     (kubernetes_secret_v1.triteia.metadata.0.name) = ""
@@ -67,35 +69,4 @@ resource "kubernetes_secret_v1" "triteia" {
 #    name      = "rabbit-default-user"
 #  }
 #}
-```
-
-
-## Deprecated Internal Module
-
-```HCL
-local {
-  namespace = "default"
-}
-
-module "triteia" {
-  source = "github.com/augustine-institute/triteia//tf/k8s"
-
-  namespace      = local.namespace
-  db_secret_name = kubernetes_secret.triteia_db.metadata.0.name
-}
-
-resource "kubernetes_secret" "triteia_db" {
-  metadata {
-    namespace = local.namespace
-    name      = "triteia-db"
-  }
-  data = {
-    VENDOR   = "mariadb"
-    HOST     = ""
-    PORT     = "3306"
-    NAME     = "db_name"
-    USER     = ""
-    PASSWORD = ""
-  }
-}
 ```
