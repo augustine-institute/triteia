@@ -6,3 +6,9 @@ export interface DbEvent extends Event {
   id: string;
   changes: JsonPatch;
 }
+
+/** The last event of a record. */
+export interface DbLastEvent extends DbEvent {
+  /** Whether it is also the record's first event. */
+  isFirst: boolean;
+}

@@ -5,7 +5,8 @@ import {
   ListOptions,
   DeleteOptions,
   HistoryOptions,
-  SearchHistoryOptions,
+  DbSearchHistoryOptions,
+  DbSearchDocumentsOptions,
 } from '../../interfaces';
 import {
   Collection,
@@ -18,7 +19,16 @@ import {
   DbConnection,
   DbDocument,
   DbEvent,
+  DbLastEvent,
 } from '../interfaces';
+import { decodeHistoryCursor, encodeHistoryCursor } from '../history-cursor';
+import {
+  CollectionMigration,
+  ExistingIndex,
+  IndexSpec,
+  IndexStatus,
+  findCoveringIndex,
+} from '../indexes';
 
 export class PostgresConnection implements DbConnection {
   private readonly logger = new Logger(PostgresConnection.name);
@@ -30,9 +40,156 @@ export class PostgresConnection implements DbConnection {
   ) {}
 
   async initialize({ id }: CollectionInput): Promise<Collection> {
+    const existed = new Set<string>();
+    for (const table of [id, `${id}Events`]) {
+      if (await this.tableExists(table)) {
+        existed.add(table);
+      }
+    }
     await this.createDocumentTable(id);
     await this.createEventTable(id);
+
+    // Index only new tables here; on existing tables, building an index can take a long time
+    // and block writes (within this transaction), so that is left to migrate.
+    const specs = this.indexSpecs(id);
+    for (const spec of specs.filter((s) => !existed.has(s.table))) {
+      await this.createIndex(spec, false);
+    }
+    const missing = await this.findMissingIndexes(
+      specs.filter((s) => existed.has(s.table)),
+    );
+    if (missing.length) {
+      this.logger.warn(
+        `Collection "${id}" is missing indexes on ${missing
+          .map((s) => `${s.table} (${s.columns.join(', ')})`)
+          .join(', ')}; use POST /collections/${id}:migrate to add them`,
+      );
+    }
     return { id };
+  }
+
+  async migrate(id: string): Promise<CollectionMigration> {
+    for (const table of [id, `${id}Events`]) {
+      if (!(await this.tableExists(table))) {
+        throw new NotFoundException(`Collection "${id}" does not exist`);
+      }
+    }
+
+    const indexes: IndexStatus[] = [];
+    for (const spec of this.indexSpecs(id)) {
+      const existing = await this.loadIndexes(spec.table);
+      const covering = findCoveringIndex(spec, existing);
+      if (covering) {
+        indexes.push({ ...spec, name: covering.name, status: 'exists' });
+        continue;
+      }
+
+      // concurrent builds aren't supported on partitioned tables
+      const concurrently = !(await this.isPartitioned(spec.table));
+      if (!concurrently) {
+        this.logger.warn(
+          `Building index ${spec.name} on partitioned table ${spec.table}, which blocks writes until finished`,
+        );
+      }
+      // a failed concurrent build leaves an invalid index, which IF NOT EXISTS would skip
+      if (existing.some((index) => index.name === spec.name && !index.valid)) {
+        this.logger.warn(`Rebuilding invalid index ${spec.name}`);
+        await this.conn.query(
+          `DROP INDEX ${concurrently ? 'CONCURRENTLY' : ''} IF EXISTS
+           ${this.conn.escapeIdentifier(spec.name)}`,
+        );
+      }
+
+      this.logger.log(`Building index ${spec.name} on ${spec.table}`);
+      const start = Date.now();
+      await this.createIndex(spec, concurrently);
+      this.logger.log(`Built index ${spec.name} in ${Date.now() - start}ms`);
+      indexes.push({ ...spec, status: 'created' });
+    }
+    return { id, indexes };
+  }
+
+  /** Indexes a collection should have, besides primary keys. */
+  protected indexSpecs(id: string): IndexSpec[] {
+    const spec = (table: string, columns: string[]): IndexSpec => ({
+      table,
+      // index names are unique per schema in postgres
+      name: `${table}_${columns.join('_')}_idx`,
+      columns,
+    });
+    return [
+      spec(id, ['globalId']),
+      spec(id, ['name']),
+      spec(id, ['date']),
+      spec(id, ['createdAt']),
+      // also covers filtering by updatedAt; for paging records in order of last update
+      spec(id, ['updatedAt', 'system', 'id']),
+      // for searching/replaying history across records in order
+      spec(`${id}Events`, ['at', 'system', 'id']),
+    ];
+  }
+
+  private async createIndex(
+    { table, name, columns }: IndexSpec,
+    concurrently: boolean,
+  ): Promise<void> {
+    await this.conn.query(
+      `CREATE INDEX ${concurrently ? 'CONCURRENTLY' : ''} IF NOT EXISTS
+         ${this.conn.escapeIdentifier(name)}
+       ON ${this.conn.escapeIdentifier(table)}
+         (${columns.map((c) => this.conn.escapeIdentifier(c)).join(', ')})`,
+    );
+  }
+
+  private async findMissingIndexes(specs: IndexSpec[]): Promise<IndexSpec[]> {
+    const missing: IndexSpec[] = [];
+    for (const spec of specs) {
+      if (!findCoveringIndex(spec, await this.loadIndexes(spec.table))) {
+        missing.push(spec);
+      }
+    }
+    return missing;
+  }
+
+  /** Plain (non-partial, non-expression) indexes on a table, with their columns in order. */
+  private async loadIndexes(table: string): Promise<ExistingIndex[]> {
+    const { rows } = await this.conn.query<ExistingIndex>(
+      `SELECT i.relname AS name, ix.indisvalid AS valid,
+         ARRAY(
+           SELECT a.attname::text
+           FROM unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+           INNER JOIN pg_attribute a
+             ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
+           ORDER BY k.ord
+         ) AS columns
+       FROM pg_index ix
+       INNER JOIN pg_class i ON i.oid = ix.indexrelid
+       WHERE ix.indrelid = to_regclass(quote_ident($1))
+         AND ix.indpred IS NULL
+         AND ix.indexprs IS NULL`,
+      [table],
+    );
+    return rows;
+  }
+
+  private async tableExists(table: string): Promise<boolean> {
+    const {
+      rows,
+    } = await this.conn.query(
+      'SELECT to_regclass(quote_ident($1)) IS NOT NULL AS exists',
+      [table],
+    );
+    return rows[0].exists;
+  }
+
+  private async isPartitioned(table: string): Promise<boolean> {
+    const {
+      rows,
+    } = await this.conn.query(
+      `SELECT relkind FROM pg_class WHERE oid = to_regclass(quote_ident($1))`,
+      [table],
+    );
+    return rows[0]?.relkind === 'p';
   }
 
   async getCollections(): Promise<CollectionSummary[]> {
@@ -220,14 +377,174 @@ export class PostgresConnection implements DbConnection {
   async searchHistory(
     collection: string,
     globalId?: string,
-    options?: SearchHistoryOptions & { updatedAfter?: string },
+    options?: DbSearchHistoryOptions,
   ): Promise<[DbEvent[], string?]> {
     const conditions: string[] = [];
     const params: unknown[] = [];
+    this.addRecordFilters(
+      conditions,
+      params,
+      globalId || options?.globalId,
+      options,
+    );
 
-    const effectiveGlobalId = globalId || options?.globalId;
-    if (effectiveGlobalId) {
-      params.push(effectiveGlobalId);
+    if (options?.updatedAfter) {
+      // deletes don't bump "updatedAt", so check both
+      params.push(options.updatedAfter);
+      conditions.push(
+        `(d."updatedAt" >= $${params.length} OR d."deletedAt" >= $${params.length})`,
+      );
+    } else if (options?.after) {
+      // records can't have events after their last update
+      params.push(options.after);
+      conditions.push(`d."updatedAt" > $${params.length}`);
+    }
+
+    if (options?.after) {
+      params.push(options.after);
+      conditions.push(`e.at > $${params.length}`);
+    }
+    if (options?.before) {
+      params.push(options.before);
+      conditions.push(`e.at < $${params.length}`);
+    }
+
+    if (options?.pageToken) {
+      // keyset pagination, which can use the (at, system, id) index
+      this.addKeysetCondition(
+        conditions,
+        params,
+        '(e.at, e.system, e.id)',
+        options.pageToken,
+        options?.asc ? '>' : '<',
+      );
+    }
+
+    const pageSize = Number(options?.pageSize || 100);
+    const dir = options?.asc ? 'ASC' : 'DESC';
+
+    const { rows } = await this.conn.query<DbEvent>(
+      `SELECT e.*
+       FROM ${this.conn.escapeIdentifier(`${collection}Events`)} e
+       INNER JOIN ${this.conn.escapeIdentifier(collection)} d
+         ON e.system = d.system AND e.id = d.id
+       ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
+       ORDER BY e.at ${dir}, e.system ${dir}, e.id ${dir}
+       LIMIT ${pageSize}`,
+      params,
+    );
+    const last = rows[pageSize - 1];
+    return [rows, last ? encodeHistoryCursor(last) : undefined];
+  }
+
+  async loadMany(
+    collection: string,
+    refs: Array<Pick<Ref, 'system' | 'id'>>,
+  ): Promise<DbDocument[]> {
+    if (!refs.length) {
+      return [];
+    }
+    const { rows } = await this.conn.query<DbDocument>(
+      `SELECT d.system, d.id, d."globalId", d.name, d.date,
+         d."createdAt", d."updatedAt", d."deletedAt"
+       FROM ${this.conn.escapeIdentifier(collection)} d
+       INNER JOIN unnest($1::text[], $2::text[]) AS r(system, id)
+         ON d.system = r.system AND d.id = r.id`,
+      [refs.map((r) => r.system), refs.map((r) => r.id)],
+    );
+    return rows;
+  }
+
+  async searchDocuments(
+    collection: string,
+    globalId?: string,
+    options?: DbSearchDocumentsOptions,
+  ): Promise<[DbDocument[], string?]> {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    this.addRecordFilters(conditions, params, globalId, options);
+
+    if (options?.changedAfter) {
+      params.push(options.changedAfter);
+      conditions.push(
+        `(d."updatedAt" >= $${params.length} OR d."deletedAt" >= $${params.length})`,
+      );
+    }
+    if (options?.updatedBefore) {
+      params.push(options.updatedBefore);
+      conditions.push(`d."updatedAt" < $${params.length}`);
+    }
+    if (options?.pageToken) {
+      // keyset pagination, which can use the ("updatedAt", system, id) index
+      this.addKeysetCondition(
+        conditions,
+        params,
+        '(d."updatedAt", d.system, d.id)',
+        options.pageToken,
+        '>',
+      );
+    }
+
+    const pageSize = Number(options?.pageSize || 100);
+    const { rows } = await this.conn.query<DbDocument>(
+      `SELECT d.system, d.id, d."globalId", d.name, d.date, d.content,
+         d."createdAt", d."updatedAt", d."deletedAt"
+       FROM ${this.conn.escapeIdentifier(collection)} d
+       ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
+       ORDER BY d."updatedAt", d.system, d.id
+       LIMIT ${pageSize}`,
+      params,
+    );
+    const last = rows[pageSize - 1];
+    return [
+      rows,
+      last
+        ? encodeHistoryCursor({ ...last, at: last.updatedAt as Date })
+        : undefined,
+    ];
+  }
+
+  async loadLastEvents(
+    collection: string,
+    refs: Array<Pick<Ref, 'system' | 'id'>>,
+    before: string,
+  ): Promise<DbLastEvent[]> {
+    if (!refs.length) {
+      return [];
+    }
+    const table = this.conn.escapeIdentifier(`${collection}Events`);
+    // each lookup is a short backwards scan of the primary key
+    const { rows } = await this.conn.query<DbLastEvent>(
+      `SELECT e.*, NOT EXISTS (
+           SELECT 1 FROM ${table} p
+           WHERE p.system = e.system AND p.id = e.id AND p.at < e.at
+         ) AS "isFirst"
+       FROM unnest($1::text[], $2::text[]) AS r(system, id)
+       CROSS JOIN LATERAL (
+         SELECT * FROM ${table} x
+         WHERE x.system = r.system AND x.id = r.id AND x.at < $3
+         ORDER BY x.at DESC
+         LIMIT 1
+       ) e`,
+      [refs.map((r) => r.system), refs.map((r) => r.id), before],
+    );
+    return rows;
+  }
+
+  /** Filter records (aliased as `d`) by global id, system, and name. */
+  private addRecordFilters(
+    conditions: string[],
+    params: unknown[],
+    globalId: string | undefined,
+    options?: {
+      system?: string;
+      globalIdPrefix?: string;
+      name?: string;
+      namePrefix?: string;
+    },
+  ): void {
+    if (globalId) {
+      params.push(globalId);
       conditions.push(`d."globalId" = $${params.length}`);
     } else if (options?.globalIdPrefix) {
       const escaped = options.globalIdPrefix.replace(/[%_\\]/g, '\\$&');
@@ -248,40 +565,20 @@ export class PostgresConnection implements DbConnection {
       params.push(`${escaped}%`);
       conditions.push(`d.name LIKE $${params.length}`);
     }
+  }
 
-    const updatedAfter = options?.updatedAfter || options?.after;
-    if (updatedAfter) {
-      params.push(updatedAfter);
-      conditions.push(`d."updatedAt" > $${params.length}`);
-    }
-
-    if (options?.after) {
-      params.push(options.after);
-      conditions.push(`e.at > $${params.length}`);
-    }
-    if (options?.before) {
-      params.push(options.before);
-      conditions.push(`e.at < $${params.length}`);
-    }
-
-    const pageSize = Number(options?.pageSize || 100);
-    const pageToken = Number(options?.pageToken || 0);
-
-    const { rows } = await this.conn.query(
-      `SELECT e.*
-       FROM ${this.conn.escapeIdentifier(`${collection}Events`)} e
-       INNER JOIN ${this.conn.escapeIdentifier(collection)} d
-         ON e.system = d.system AND e.id = d.id
-       ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
-       ORDER BY e.at ${options?.asc ? 'ASC' : 'DESC'}
-       OFFSET ${pageToken}
-       LIMIT ${pageSize}`,
-      params,
-    );
-    return [
-      rows,
-      rows.length === pageSize ? String(pageSize + pageToken) : undefined,
-    ];
+  /** Keyset pagination with a row comparison on (time, system, id) columns. */
+  private addKeysetCondition(
+    conditions: string[],
+    params: unknown[],
+    columns: string,
+    pageToken: string,
+    cmp: '>' | '<',
+  ): void {
+    const cursor = decodeHistoryCursor(pageToken);
+    params.push(cursor.at, cursor.system, cursor.id);
+    const n = params.length;
+    conditions.push(`${columns} ${cmp} ($${n - 2}, $${n - 1}, $${n})`);
   }
 
   async listRelated(
@@ -416,11 +713,6 @@ export class PostgresConnection implements DbConnection {
        )
        ${this.partitioned ? 'PARTITION BY LIST ("system")' : ''}`,
     );
-    for (const name of ['globalId', 'name', 'date', 'createdAt', 'updatedAt']) {
-      await this.conn.query(
-        `CREATE INDEX IF NOT EXISTS "${name}_idx" ON ${table} ("${name}")`,
-      );
-    }
   }
 
   protected async createEventTable(id: string) {

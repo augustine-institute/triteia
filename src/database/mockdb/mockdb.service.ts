@@ -4,7 +4,8 @@ import {
   ListOptions,
   DeleteOptions,
   HistoryOptions,
-  SearchHistoryOptions,
+  DbSearchHistoryOptions,
+  DbSearchDocumentsOptions,
 } from '../../interfaces';
 import {
   ChangeOp,
@@ -18,13 +19,19 @@ import {
   DbConnection,
   DbDocument,
   DbEvent,
+  DbLastEvent,
 } from '../interfaces';
 import { DatabaseService } from '../database.service';
+import { CollectionMigration } from '../indexes';
 
 @Injectable()
 export class MockdbService extends DatabaseService {
   async initialize({ id }: CollectionInput): Promise<Collection> {
     return { id };
+  }
+
+  async migrate(id: string): Promise<CollectionMigration> {
+    return { id, indexes: [] };
   }
 
   async getCollections(): Promise<CollectionSummary[]> {
@@ -103,10 +110,57 @@ export class MockdbService extends DatabaseService {
     return [[event], undefined];
   }
 
+  async loadMany(
+    collection: string,
+    refs: Array<Pick<Ref, 'system' | 'id'>>,
+  ): Promise<DbDocument[]> {
+    return refs.map(({ system, id }) => ({
+      system,
+      id,
+      name: `mock ${collection}`,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }));
+  }
+
+  async searchDocuments(
+    collection: string,
+    globalId?: string,
+    options?: DbSearchDocumentsOptions,
+  ): Promise<[DbDocument[], string?]> {
+    return [
+      [
+        {
+          system: options?.system || 'mock-system',
+          id: 'mock-1234',
+          globalId,
+          name: `mock ${collection}`,
+          content: { id: 'mock-1234', name: `mock ${collection}` },
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      ],
+      undefined,
+    ];
+  }
+
+  async loadLastEvents(
+    collection: string,
+    refs: Array<Pick<Ref, 'system' | 'id'>>,
+  ): Promise<DbLastEvent[]> {
+    return refs.map(({ system, id }) => ({
+      system,
+      id,
+      at: new Date(),
+      changes: [],
+      isFirst: false,
+    }));
+  }
+
   async searchHistory(
     collection: string,
     globalId?: string,
-    options?: SearchHistoryOptions & { updatedAfter?: string },
+    options?: DbSearchHistoryOptions,
   ): Promise<[DbEvent[], string?]> {
     const event: DbEvent = {
       system: options?.system || 'mock-system',

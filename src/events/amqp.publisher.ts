@@ -111,13 +111,20 @@ export class AmqpPublisher implements OnModuleInit, OnModuleDestroy {
     await this.connection.close();
   }
 
-  async emit({ op, document }: AppEventTypes['document']) {
+  async emit({ op, document, replay }: AppEventTypes['document']) {
     const address = `${this.targetPrefix}${document.collection}.${document.system}.${op}`;
     const sender = await this.getSender(address);
 
+    const message = this.serialize(document);
+    // lets consumers tell replays apart from new changes (a header in AMQP 0-9-1)
+    message.application_properties = {
+      ...message.application_properties,
+      replay: !!replay,
+    };
+
     // this seems to wait for delivery to a queue, but not for it to be received
     try {
-      await sender.send(this.serialize(document), {
+      await sender.send(message, {
         timeoutInSeconds: 10,
       });
       this.logger.debug(`Event sent to ${address} for ${document.id}`);

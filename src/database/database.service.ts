@@ -8,7 +8,8 @@ import {
   ListOptions,
   DeleteOptions,
   HistoryOptions,
-  SearchHistoryOptions,
+  DbSearchHistoryOptions,
+  DbSearchDocumentsOptions,
 } from '../interfaces';
 import { Collection, CollectionInput, DocumentInput } from '../schema';
 import {
@@ -16,7 +17,9 @@ import {
   DbConnection,
   DbDocument,
   DbEvent,
+  DbLastEvent,
 } from './interfaces';
+import { CollectionMigration } from './indexes';
 
 @Injectable()
 export abstract class DatabaseService implements DbConnection {
@@ -39,6 +42,13 @@ export abstract class DatabaseService implements DbConnection {
   async initialize(input: CollectionInput): Promise<Collection> {
     return this.withTransaction((conn) => {
       return conn.initialize(input);
+    });
+  }
+
+  async migrate(collection: string): Promise<CollectionMigration> {
+    // not in a transaction, so postgres can build indexes concurrently
+    return this.withConnection((conn) => {
+      return conn.migrate(collection);
     });
   }
 
@@ -113,10 +123,45 @@ export abstract class DatabaseService implements DbConnection {
   async searchHistory(
     collection: string,
     globalId?: string,
-    options?: SearchHistoryOptions & { updatedAfter?: string },
+    options?: DbSearchHistoryOptions,
   ): Promise<[DbEvent[], string?]> {
     return this.withTransaction((conn) => {
       return conn.searchHistory(collection, globalId, options);
+    });
+  }
+
+  async loadMany(
+    collection: string,
+    refs: Array<Pick<Ref, 'system' | 'id'>>,
+  ): Promise<DbDocument[]> {
+    if (!refs.length) {
+      return [];
+    }
+    return this.withTransaction((conn) => {
+      return conn.loadMany(collection, refs);
+    });
+  }
+
+  async searchDocuments(
+    collection: string,
+    globalId?: string,
+    options?: DbSearchDocumentsOptions,
+  ): Promise<[DbDocument[], string?]> {
+    return this.withTransaction((conn) => {
+      return conn.searchDocuments(collection, globalId, options);
+    });
+  }
+
+  async loadLastEvents(
+    collection: string,
+    refs: Array<Pick<Ref, 'system' | 'id'>>,
+    before: string,
+  ): Promise<DbLastEvent[]> {
+    if (!refs.length) {
+      return [];
+    }
+    return this.withTransaction((conn) => {
+      return conn.loadLastEvents(collection, refs, before);
     });
   }
 

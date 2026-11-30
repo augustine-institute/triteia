@@ -5,7 +5,8 @@ import {
   ListOptions,
   DeleteOptions,
   HistoryOptions,
-  SearchHistoryOptions,
+  DbSearchHistoryOptions,
+  DbSearchDocumentsOptions,
 } from '../../interfaces';
 import {
   Collection,
@@ -18,7 +19,16 @@ import {
   DbConnection,
   DbDocument,
   DbEvent,
+  DbLastEvent,
 } from '../interfaces';
+import { decodeHistoryCursor, encodeHistoryCursor } from '../history-cursor';
+import {
+  CollectionMigration,
+  ExistingIndex,
+  IndexSpec,
+  IndexStatus,
+  findCoveringIndex,
+} from '../indexes';
 
 export class MariadbConnection implements DbConnection {
   private readonly logger = new Logger(MariadbConnection.name);
@@ -36,9 +46,102 @@ export class MariadbConnection implements DbConnection {
   ) {}
 
   async initialize({ id }: CollectionInput): Promise<Collection> {
+    // new tables are created with their indexes; existing tables are left as they are
     await this.createDocumentTable(id);
     await this.createEventTable(id);
+
+    const missing: IndexSpec[] = [];
+    for (const spec of this.indexSpecs(id)) {
+      if (!findCoveringIndex(spec, await this.loadIndexes(spec.table))) {
+        missing.push(spec);
+      }
+    }
+    if (missing.length) {
+      this.logger.warn(
+        `Collection "${id}" is missing indexes on ${missing
+          .map((s) => `${s.table} (${s.columns.join(', ')})`)
+          .join(', ')}; use POST /collections/${id}:migrate to add them`,
+      );
+    }
     return { id };
+  }
+
+  async migrate(id: string): Promise<CollectionMigration> {
+    for (const table of [id, `${id}Events`]) {
+      if (!(await this.tableExists(table))) {
+        throw new NotFoundException(`Collection "${id}" does not exist`);
+      }
+    }
+
+    const indexes: IndexStatus[] = [];
+    for (const spec of this.indexSpecs(id)) {
+      const covering = findCoveringIndex(
+        spec,
+        await this.loadIndexes(spec.table),
+      );
+      if (covering) {
+        indexes.push({ ...spec, name: covering.name, status: 'exists' });
+        continue;
+      }
+
+      this.logger.log(`Building index ${spec.name} on ${spec.table}`);
+      const start = Date.now();
+      // online DDL; fails instead of blocking writes if that isn't possible
+      await this.conn.query(
+        `CREATE INDEX IF NOT EXISTS ${this.conn.escapeId(spec.name)}
+         ON ${this.conn.escapeId(spec.table)}
+           (${spec.columns.map((c) => this.conn.escapeId(c)).join(', ')})
+         ALGORITHM=INPLACE LOCK=NONE`,
+      );
+      this.logger.log(`Built index ${spec.name} in ${Date.now() - start}ms`);
+      indexes.push({ ...spec, status: 'created' });
+    }
+    return { id, indexes };
+  }
+
+  /**
+   * Indexes a collection should have, besides primary keys, matching those in the table definitions.
+   *
+   * Note: InnoDB secondary indexes implicitly end with the primary key (system, id).
+   */
+  protected indexSpecs(id: string): IndexSpec[] {
+    const events = `${id}Events`;
+    return [
+      ...[
+        'globalId',
+        'name',
+        'date',
+        'createdAt',
+        'updatedAt',
+      ].map((column) => ({ table: id, name: column, columns: [column] })),
+      { table: events, name: 'at_system_id', columns: ['at', 'system', 'id'] },
+    ];
+  }
+
+  /** Indexes on a table, with their columns in order. */
+  private async loadIndexes(table: string): Promise<ExistingIndex[]> {
+    const rows = await this.conn.query(
+      `SELECT index_name AS name,
+         GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ',') AS columns
+       FROM information_schema.statistics
+       WHERE table_schema = DATABASE() AND table_name = ?
+       GROUP BY index_name`,
+      [table],
+    );
+    return rows.map((row: { name: string; columns: string }) => ({
+      name: row.name,
+      columns: row.columns.split(','),
+      valid: true,
+    }));
+  }
+
+  private async tableExists(table: string): Promise<boolean> {
+    const rows = await this.conn.query(
+      `SELECT 1 FROM information_schema.tables
+       WHERE table_schema = DATABASE() AND table_name = ?`,
+      [table],
+    );
+    return rows.length > 0;
   }
 
   async getCollections(): Promise<CollectionSummary[]> {
@@ -54,7 +157,7 @@ export class MariadbConnection implements DbConnection {
       try {
         const counts = await this.conn.query(`
           SELECT system, count(*) as count
-          FROM \`${collection}\`
+          FROM ${this.conn.escapeId(collection)}
           GROUP BY system
         `);
         summaries.push({
@@ -228,15 +331,178 @@ export class MariadbConnection implements DbConnection {
   async searchHistory(
     collection: string,
     globalId?: string,
-    options?: SearchHistoryOptions & { updatedAfter?: string },
+    options?: DbSearchHistoryOptions,
   ): Promise<[DbEvent[], string?]> {
     const conditions: string[] = [];
     const params: unknown[] = [];
+    this.addRecordFilters(
+      conditions,
+      params,
+      globalId || options?.globalId,
+      options,
+    );
 
-    const effectiveGlobalId = globalId || options?.globalId;
-    if (effectiveGlobalId) {
+    if (options?.updatedAfter) {
+      // deletes don't always bump updatedAt, so check both
+      conditions.push('(d.updatedAt >= ? OR d.deletedAt >= ?)');
+      params.push(options.updatedAfter, options.updatedAfter);
+    } else if (options?.after) {
+      // records can't have events after their last update
+      conditions.push('d.updatedAt > ?');
+      params.push(options.after);
+    }
+
+    if (options?.after) {
+      conditions.push('e.at > ?');
+      params.push(options.after);
+    }
+    if (options?.before) {
+      conditions.push('e.at < ?');
+      params.push(options.before);
+    }
+
+    if (options?.pageToken) {
+      this.addKeysetCondition(
+        conditions,
+        params,
+        ['e.at', 'e.system', 'e.id'],
+        options.pageToken,
+        options?.asc ? '>' : '<',
+      );
+    }
+
+    const pageSize = Number(options?.pageSize || 100);
+    const dir = options?.asc ? 'ASC' : 'DESC';
+
+    // Without a selective filter on records, MariaDB may choose to scan every record
+    // and sort all of their events for each page (it ignores the LIMIT when ordering joins).
+    // Reading events in index order first lets it stop at the page size.
+    const selective =
+      globalId ||
+      options?.globalId ||
+      options?.globalIdPrefix ||
+      options?.name ||
+      options?.namePrefix;
+    const join = selective ? 'INNER JOIN' : 'STRAIGHT_JOIN';
+
+    const results: DbEvent[] = await this.conn.query(
+      `SELECT e.*
+       FROM ${this.conn.escapeId(`${collection}Events`)} e
+       ${join} ${this.conn.escapeId(collection)} d
+         ON e.system = d.system AND e.id = d.id
+       ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
+       ORDER BY e.at ${dir}, e.system ${dir}, e.id ${dir}
+       LIMIT ${pageSize}`,
+      params,
+    );
+    const last = results?.[pageSize - 1];
+    return [results, last ? encodeHistoryCursor(last) : undefined];
+  }
+
+  async loadMany(
+    collection: string,
+    refs: Array<Pick<Ref, 'system' | 'id'>>,
+  ): Promise<DbDocument[]> {
+    if (!refs.length) {
+      return [];
+    }
+    return await this.conn.query(
+      `SELECT system, id, globalId, name, date, createdAt, updatedAt, deletedAt
+       FROM ${this.conn.escapeId(collection)}
+       WHERE ${refs.map(() => '(system = ? AND id = ?)').join(' OR ')}`,
+      refs.flatMap(({ system, id }) => [system, id]),
+    );
+  }
+
+  async searchDocuments(
+    collection: string,
+    globalId?: string,
+    options?: DbSearchDocumentsOptions,
+  ): Promise<[DbDocument[], string?]> {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    this.addRecordFilters(conditions, params, globalId, options);
+
+    if (options?.changedAfter) {
+      conditions.push('(d.updatedAt >= ? OR d.deletedAt >= ?)');
+      params.push(options.changedAfter, options.changedAfter);
+    }
+    if (options?.updatedBefore) {
+      conditions.push('d.updatedAt < ?');
+      params.push(options.updatedBefore);
+    }
+    if (options?.pageToken) {
+      this.addKeysetCondition(
+        conditions,
+        params,
+        ['d.updatedAt', 'd.system', 'd.id'],
+        options.pageToken,
+        '>',
+      );
+    }
+
+    const pageSize = Number(options?.pageSize || 100);
+    const results: DbDocument[] = await this.conn.query(
+      `SELECT d.system, d.id, d.globalId, d.name, d.date, d.content,
+         d.createdAt, d.updatedAt, d.deletedAt
+       FROM ${this.conn.escapeId(collection)} d
+       ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
+       ORDER BY d.updatedAt, d.system, d.id
+       LIMIT ${pageSize}`,
+      params,
+    );
+    const last = results?.[pageSize - 1];
+    return [
+      results,
+      last
+        ? encodeHistoryCursor({ ...last, at: last.updatedAt as Date })
+        : undefined,
+    ];
+  }
+
+  async loadLastEvents(
+    collection: string,
+    refs: Array<Pick<Ref, 'system' | 'id'>>,
+    before: string,
+  ): Promise<DbLastEvent[]> {
+    if (!refs.length) {
+      return [];
+    }
+    const table = this.conn.escapeId(`${collection}Events`);
+    // MIN/MAX of the primary key's last column can be read with a loose index scan
+    const rows: Array<DbEvent & { firstAt: Date }> = await this.conn.query(
+      `SELECT e.*, m.firstAt
+       FROM ${table} e
+       INNER JOIN (
+         SELECT system, id, MAX(at) AS lastAt, MIN(at) AS firstAt
+         FROM ${table}
+         WHERE (${refs.map(() => '(system = ? AND id = ?)').join(' OR ')})
+           AND at < ?
+         GROUP BY system, id
+       ) m ON e.system = m.system AND e.id = m.id AND e.at = m.lastAt`,
+      [...refs.flatMap(({ system, id }) => [system, id]), before],
+    );
+    return rows.map(({ firstAt, ...event }) => ({
+      ...event,
+      isFirst: firstAt.getTime() === event.at.getTime(),
+    }));
+  }
+
+  /** Filter records (aliased as `d`) by global id, system, and name. */
+  private addRecordFilters(
+    conditions: string[],
+    params: unknown[],
+    globalId: string | undefined,
+    options?: {
+      system?: string;
+      globalIdPrefix?: string;
+      name?: string;
+      namePrefix?: string;
+    },
+  ): void {
+    if (globalId) {
       conditions.push('d.globalId = ?');
-      params.push(effectiveGlobalId);
+      params.push(globalId);
     } else if (options?.globalIdPrefix) {
       conditions.push('d.globalId LIKE ?');
       params.push(`${options.globalIdPrefix.replace(/[%_\\]/g, '\\$&')}%`);
@@ -254,39 +520,34 @@ export class MariadbConnection implements DbConnection {
       conditions.push('d.name LIKE ?');
       params.push(`${options.namePrefix.replace(/[%_\\]/g, '\\$&')}%`);
     }
+  }
 
-    const updatedAfter = options?.updatedAfter || options?.after;
-    if (updatedAfter) {
-      conditions.push('d.updatedAt > ?');
-      params.push(updatedAfter);
-    }
-
-    if (options?.after) {
-      conditions.push('e.at > ?');
-      params.push(options.after);
-    }
-    if (options?.before) {
-      conditions.push('e.at < ?');
-      params.push(options.before);
-    }
-
-    const pageSize = Number(options?.pageSize || 100);
-    const pageToken = Number(options?.pageToken || 0);
-
-    const results = await this.conn.query(
-      `SELECT e.*
-       FROM ${this.conn.escapeId(`${collection}Events`)} e
-       INNER JOIN ${this.conn.escapeId(collection)} d
-         ON e.system = d.system AND e.id = d.id
-       ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
-       ORDER BY e.at ${options?.asc ? 'ASC' : 'DESC'}
-       LIMIT ${pageToken},${pageSize}`,
-      params,
+  /**
+   * Keyset pagination on (time, system, id) columns from a page token.
+   *
+   * The leading bound on the time column allows an index range scan,
+   * since MariaDB doesn't optimize row comparisons.
+   */
+  private addKeysetCondition(
+    conditions: string[],
+    params: unknown[],
+    [at, system, id]: [string, string, string],
+    pageToken: string,
+    cmp: '>' | '<',
+  ): void {
+    const cursor = decodeHistoryCursor(pageToken);
+    conditions.push(
+      `${at} ${cmp}= ? AND (${at} ${cmp} ? OR (${at} = ? AND
+        (${system} ${cmp} ? OR (${system} = ? AND ${id} ${cmp} ?))))`,
     );
-    return [
-      results,
-      results?.length === pageSize ? String(pageSize + pageToken) : undefined,
-    ];
+    params.push(
+      cursor.at,
+      cursor.at,
+      cursor.at,
+      cursor.system,
+      cursor.system,
+      cursor.id,
+    );
   }
 
   async listRelated(
@@ -436,6 +697,7 @@ export class MariadbConnection implements DbConnection {
          name VARCHAR(255),
          changes JSON,
          PRIMARY KEY (system, id, at),
+         KEY at_system_id (at, system, id),
          CONSTRAINT ${this.conn.escapeId(constraint)} FOREIGN KEY (system, id)
          REFERENCES ${this.conn.escapeId(id)} (system, id)
          ON DELETE CASCADE ON UPDATE CASCADE

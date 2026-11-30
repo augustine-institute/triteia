@@ -73,6 +73,7 @@ curl "localhost:3000/collections/users?createdAfter=2024-01-01&createdBefore=202
 | GET    | `/health`                                                 | Health check                                    |
 | GET    | `/graphql`                                                | GraphQL interface                               |
 | POST   | `/collections`                                            | Initialize a new collection                     |
+| POST   | `/collections/:collection[:]migrate`                      | Add missing indexes to a collection             |
 | GET    | `/collections`                                            | List all collections and their systems          |
 | POST   | `/collections/:collection`                                | Save a document                                 |
 | GET    | `/collections/:collection/:system?`                       | List documents                                  |
@@ -85,6 +86,8 @@ curl "localhost:3000/collections/users?createdAfter=2024-01-01&createdBefore=202
 | GET    | `/history/:collection/:system/:id`                        | Retrieve full event history                     |
 | POST   | `/history/:collection/:system/:id[:]replay`               | Replay full event history                       |
 | POST   | `/history/:collection/:system?[:]replay`                  | Replay searched event history                   |
+
+Boolean query parameters (`asc`, `deleted`, `withContent`, `merge`, `latest`) must be `true` or `false` (or `1` or `0`); other values are rejected with a 400 error.
 
 ## Health Check Endpoint
 
@@ -127,7 +130,22 @@ curl "localhost:3000/collections/users?createdAfter=2024-01-01&createdBefore=202
     curl -X POST -H "Content-Type: application/json" -d '{"id": "users"}' http://localhost:3000/collections
     ```
 *   **Response:** A `Collection` object.
-*   **Notes:**  Requires a unique collection ID.
+*   **Notes:**  Creates the collection's tables and indexes if they don't exist, so it is safe to call repeatedly. Existing tables are not changed; if they are missing indexes, a warning is logged suggesting [Migrate Collection](#migrate-collection).
+
+### Migrate Collection
+
+**POST `/collections/:collection[:]migrate`**
+
+*   **Description:** Adds any indexes missing from an existing collection, e.g. ones added by a newer version. Indexes which already exist under another name are reused.
+*   **Example Request:**
+    ```bash
+    curl -X POST http://localhost:3000/collections/users:migrate
+    ```
+*   **Response:** The collection ID, and each index with its status: `created`, or `exists` with the name of the existing index.
+    ```json
+    { "id": "users", "indexes": [{ "table": "usersEvents", "name": "usersEvents_at_system_id_idx", "columns": ["at", "system", "id"], "status": "created" }] }
+    ```
+*   **Notes:** Building an index on a large table can take minutes, and the request waits for it to finish. Writes are not blocked: Postgres builds indexes concurrently (except on partitioned tables), and MariaDB uses online DDL, which fails rather than locking the table if that isn't possible. If a Postgres build fails, it leaves an invalid index, which the next migration rebuilds. Responds with a 404 error if the collection doesn't exist.
 
 ### List Collections
 
@@ -286,7 +304,7 @@ curl "localhost:3000/collections/users?createdAfter=2024-01-01&createdBefore=202
     *   `after`: Lower bound for the event timestamp.
 *   **Query Parameters (Pagination):**
     *   `pageSize`: Number of events to return (default 100).
-    *   `pageToken`: Offset for the next page.
+    *   `pageToken`: The `nextPageToken` from the previous response (opaque).
     *   `asc`: Sort events in ascending order (boolean).
 *   **Example Request:**
     ```bash
@@ -321,11 +339,10 @@ curl "localhost:3000/collections/users?createdAfter=2024-01-01&createdBefore=202
     *   `id` (required): The ID of the document.
 *   **Query Parameters:**
     *   `delay` (optional): Delay between replayed events in milliseconds.
-    *   `page` (optional): Page number for pagination.
-    *   `pageSize` (optional): Number of events per page.
-    *   `asc` (optional): Sort events in ascending order (boolean).
-    *   `before` (optional): Upper bound for the event timestamp.
-    *   `after` (optional): Lower bound for the event timestamp.
+    *   `before` (optional): Upper bound for the event timestamp. Defaults to when the replay starts, so changes made during the replay are not sent twice.
+    *   `after` (optional): Lower bound for the event timestamp. Earlier events are still loaded to rebuild the content, but are not emitted.
+    *   `latest` (optional): `true` to emit only the record's current state (see [Latest State Replays](#latest-state-replays)).
+*   **Notes:** Events are emitted in chronological order, and the request waits for each one to be published. A deletion is emitted after the record's last event. See [Replayed Events](#replayed-events).
 *   **Example Request:**
     ```bash
     curl -X POST "http://localhost:3000/history/products/inventory/123:replay?after=2026-01-01&delay=100"
@@ -346,13 +363,30 @@ curl "localhost:3000/collections/users?createdAfter=2024-01-01&createdBefore=202
     *   `globalIdPrefix` (optional): Search for global IDs starting with this value.
     *   `name` (optional): Exact match for name.
     *   `namePrefix` (optional): Search for names starting with this value.
-    *   `before` (optional): Upper bound for the event timestamp.
-    *   `after` (optional): Lower bound for the event timestamp.
+    *   `before` (optional): Upper bound for the event timestamp. Defaults to when the replay starts.
+    *   `after` (optional): Lower bound for the event timestamp. The full history of each record changed since then is loaded to rebuild its content, but only later events are emitted.
+    *   `latest` (optional): `true` to emit only each record's current state (see [Latest State Replays](#latest-state-replays)).
+*   **Notes:** Events across all matching records are emitted in chronological order, interleaved with their deletions. The content of every record that is still being replayed is held in memory, so prefer narrow filters (`system`, `globalIdPrefix`, `after`) or `latest=true` for large collections. Collections created before this endpoint existed need the indexes it relies on; add them with [Migrate Collection](#migrate-collection). See [Replayed Events](#replayed-events).
 *   **Example Request:**
     ```bash
     curl -X POST "http://localhost:3000/history/products:replay?after=2026-01-01&delay=100"
+
+    # only the current state of each inventory record changed this year
+    curl -X POST "http://localhost:3000/history/products/inventory:replay?after=2026-01-01&latest=true"
     ```
 *   **Response:** Specifies the number of events replayed (`{ replayed: number }`).
+
+### Latest State Replays
+
+With `latest=true`, a replay emits one event per record instead of every change, for integrations which only need each record's current state. It is much lighter on the database, since the content is read as stored instead of rebuilt from each change.
+
+*   A deleted record is emitted as `deleted`. Any other record is emitted as `updated`, with its last change as the `event`, or as `created` if it has only ever had one change.
+*   Records are emitted in order of their last update. With `after`, only records updated or deleted since then are included.
+*   `before` is not supported, because the state is as of the start of the replay. Records changed during the replay are skipped, since those changes are already emitted as they happen.
+
+### Replayed Events
+
+Replayed events are published to the same addresses as new changes, so existing consumers receive them. AMQP messages have a `replay` application property (a header in AMQP 0-9-1, e.g. RabbitMQ), which is `true` for replayed events and `false` for new changes. With `LOG_EVENTS`, replayed events are logged with `"replay":true`.
 
 ## Development
 

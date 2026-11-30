@@ -3,7 +3,8 @@ import {
   ListOptions,
   DeleteOptions,
   HistoryOptions,
-  SearchHistoryOptions,
+  DbSearchHistoryOptions,
+  DbSearchDocumentsOptions,
 } from '../../interfaces';
 import {
   Collection,
@@ -12,7 +13,8 @@ import {
   Event,
 } from '../../schema';
 import { DbDocument } from './db-document.interface';
-import { DbEvent } from './db-event.interface';
+import { DbEvent, DbLastEvent } from './db-event.interface';
+import { CollectionMigration } from '../indexes';
 
 export interface CollectionSummary {
   id: string;
@@ -20,7 +22,19 @@ export interface CollectionSummary {
 }
 
 export interface DbConnection {
+  /**
+   * Create a collection's tables if they don't exist.
+   *
+   * This is cheap and safe to call often; it doesn't change existing tables.
+   */
   initialize(collection: CollectionInput): Promise<Collection>;
+
+  /**
+   * Add any missing indexes to an existing collection, without blocking writes where possible.
+   *
+   * This may take a long time on large tables, and should be called outside of a transaction.
+   */
+  migrate(collection: string): Promise<CollectionMigration>;
 
   getCollections(): Promise<CollectionSummary[]>;
 
@@ -40,8 +54,28 @@ export interface DbConnection {
   searchHistory(
     collection: string,
     globalId?: string,
-    options?: SearchHistoryOptions & { updatedAfter?: string },
+    options?: DbSearchHistoryOptions,
   ): Promise<[DbEvent[], string?]>;
+
+  /** Load the metadata (without content) of many records, including deleted. */
+  loadMany(
+    collection: string,
+    refs: Array<Pick<Ref, 'system' | 'id'>>,
+  ): Promise<DbDocument[]>;
+
+  /** Page through records (with content, including deleted) by (updatedAt, system, id). */
+  searchDocuments(
+    collection: string,
+    globalId?: string,
+    options?: DbSearchDocumentsOptions,
+  ): Promise<[DbDocument[], string?]>;
+
+  /** Load the last event before some time for each of many records. */
+  loadLastEvents(
+    collection: string,
+    refs: Array<Pick<Ref, 'system' | 'id'>>,
+    before: string,
+  ): Promise<DbLastEvent[]>;
 
   listRelated(
     ref: Ref,

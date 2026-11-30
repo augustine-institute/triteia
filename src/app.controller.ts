@@ -18,6 +18,7 @@ import {
 } from '@nestjs/terminus';
 import { AppHealthIndicator } from './app.health';
 import { AppService } from './app.service';
+import { CollectionMigration } from './database/indexes';
 import {
   Ref,
   JsonPatch,
@@ -119,6 +120,18 @@ export class AppController {
       throw new BadRequestException();
     }
     return this.appService.initialize(data);
+  }
+
+  /**
+   * Add any missing indexes to an existing collection.
+   *
+   * Note: this must be declared before saving to `collections/:collection`, which also matches.
+   */
+  @Post('collections/:collection[:]migrate')
+  async migrate(
+    @Param('collection') collection: string,
+  ): Promise<CollectionMigration> {
+    return this.appService.migrate(collection);
   }
 
   @Post('collections/:collection')

@@ -6,6 +6,8 @@ export interface AppEventTypes {
   document: {
     op: 'created' | 'updated' | 'deleted';
     document: Document;
+    /** Whether this re-sends a past change (from a replay), instead of a new change. */
+    replay?: boolean;
   };
 }
 export type AnyAppEvent = AppEventTypes[keyof AppEventTypes];

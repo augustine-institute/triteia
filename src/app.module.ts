@@ -1,5 +1,6 @@
 import { join } from 'path';
 import { Module } from '@nestjs/common';
+import { APP_PIPE } from '@nestjs/core';
 import { GraphQLModule } from '@nestjs/graphql';
 import { ApolloDriver, ApolloDriverConfig } from '@nestjs/apollo';
 import { TerminusModule } from '@nestjs/terminus';
@@ -11,6 +12,7 @@ import { AppHealthIndicator } from './app.health';
 import { AppResolver } from './app.resolver';
 import { DatabaseModule } from './database/database.module';
 import { EventsModule } from './events/events.module';
+import { QueryBooleansPipe } from './query-booleans.pipe';
 
 @Module({
   imports: [
@@ -36,6 +38,11 @@ import { EventsModule } from './events/events.module';
     EventsModule,
   ],
   controllers: [AppController],
-  providers: [AppService, AppHealthIndicator, AppResolver],
+  providers: [
+    AppService,
+    AppHealthIndicator,
+    AppResolver,
+    { provide: APP_PIPE, useClass: QueryBooleansPipe },
+  ],
 })
 export class AppModule {}
