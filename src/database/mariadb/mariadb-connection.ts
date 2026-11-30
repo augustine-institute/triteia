@@ -7,6 +7,7 @@ import {
   HistoryOptions,
   DbSearchHistoryOptions,
   DbSearchDocumentsOptions,
+  RecordFilters,
 } from '../../interfaces';
 import {
   Collection,
@@ -26,9 +27,11 @@ import {
   CollectionMigration,
   ExistingIndex,
   IndexSpec,
-  IndexStatus,
-  findCoveringIndex,
+  assertCollectionExists,
+  migrateIndexes,
+  warnMissingIndexes,
 } from '../indexes';
+import { likePrefix } from '../sql';
 
 export class MariadbConnection implements DbConnection {
   private readonly logger = new Logger(MariadbConnection.name);
@@ -49,73 +52,107 @@ export class MariadbConnection implements DbConnection {
     // new tables are created with their indexes; existing tables are left as they are
     await this.createDocumentTable(id);
     await this.createEventTable(id);
-
-    const missing: IndexSpec[] = [];
-    for (const spec of this.indexSpecs(id)) {
-      if (!findCoveringIndex(spec, await this.loadIndexes(spec.table))) {
-        missing.push(spec);
-      }
-    }
-    if (missing.length) {
-      this.logger.warn(
-        `Collection "${id}" is missing indexes on ${missing
-          .map((s) => `${s.table} (${s.columns.join(', ')})`)
-          .join(', ')}; use POST /collections/${id}:migrate to add them`,
-      );
-    }
+    await warnMissingIndexes(this.logger, id, this.indexSpecs(id), (table) =>
+      this.loadIndexes(table),
+    );
     return { id };
   }
 
   async migrate(id: string): Promise<CollectionMigration> {
-    for (const table of [id, `${id}Events`]) {
-      if (!(await this.tableExists(table))) {
-        throw new NotFoundException(`Collection "${id}" does not exist`);
-      }
-    }
-
-    const indexes: IndexStatus[] = [];
-    for (const spec of this.indexSpecs(id)) {
-      const covering = findCoveringIndex(
-        spec,
-        await this.loadIndexes(spec.table),
-      );
-      if (covering) {
-        indexes.push({ ...spec, name: covering.name, status: 'exists' });
-        continue;
-      }
-
-      this.logger.log(`Building index ${spec.name} on ${spec.table}`);
-      const start = Date.now();
-      // online DDL; fails instead of blocking writes if that isn't possible
-      await this.conn.query(
-        `CREATE INDEX IF NOT EXISTS ${this.conn.escapeId(spec.name)}
-         ON ${this.conn.escapeId(spec.table)}
-           (${spec.columns.map((c) => this.conn.escapeId(c)).join(', ')})
-         ALGORITHM=INPLACE LOCK=NONE`,
-      );
-      this.logger.log(`Built index ${spec.name} in ${Date.now() - start}ms`);
-      indexes.push({ ...spec, status: 'created' });
-    }
-    return { id, indexes };
+    await assertCollectionExists(id, (table) => this.tableExists(table));
+    const indexes = await migrateIndexes(
+      this.logger,
+      this.indexSpecs(id),
+      (table) => this.loadIndexes(table),
+      async ({ table, name, columns }) => {
+        // online DDL; fails instead of blocking writes if that isn't possible
+        await this.conn.query(
+          `CREATE INDEX IF NOT EXISTS ${this.conn.escapeId(name)}
+           ON ${this.conn.escapeId(table)} ${this.columnList(columns)}
+           ALGORITHM=INPLACE LOCK=NONE`,
+        );
+      },
+    );
+    return { id, indexes, repairedRecords: await this.repairUpdatedAt(id) };
   }
 
   /**
-   * Indexes a collection should have, besides primary keys, matching those in the table definitions.
+   * Move updatedAt forward to the record's last event where it's behind.
+   *
+   * Since 1.6.1, a named event saved without other changes left updatedAt alone.
+   * (Deletes already update it here.)
+   */
+  private async repairUpdatedAt(id: string): Promise<number> {
+    // read first, without locking every record; each check is a short primary key range
+    // (grouping all events instead sorts the whole table)
+    const events = this.conn.escapeId(`${id}Events`);
+    const rows: Array<{
+      system: string;
+      id: string;
+      lastAt: Date;
+    }> = await this.conn.query(
+      `SELECT d.system, d.id,
+         (SELECT MAX(at) FROM ${events} e
+          WHERE e.system = d.system AND e.id = d.id) AS lastAt
+       FROM ${this.conn.escapeId(id)} d
+       WHERE EXISTS (
+         SELECT 1 FROM ${events} e
+         WHERE e.system = d.system AND e.id = d.id AND e.at > d.updatedAt
+       )`,
+    );
+    let repaired = 0;
+    for (const row of rows) {
+      const result = await this.conn.query(
+        `UPDATE ${this.conn.escapeId(id)}
+         SET updatedAt = ?
+         WHERE system = ? AND id = ? AND updatedAt < ?`,
+        [row.lastAt, row.system, row.id, row.lastAt],
+      );
+      repaired += result.affectedRows;
+    }
+    if (repaired) {
+      this.logger.log(
+        `Moved updatedAt forward on ${repaired} records in ${id}`,
+      );
+    }
+    return repaired;
+  }
+
+  /**
+   * Indexes a collection should have, besides primary keys; also used to create tables.
    *
    * Note: InnoDB secondary indexes implicitly end with the primary key (system, id).
    */
   protected indexSpecs(id: string): IndexSpec[] {
-    const events = `${id}Events`;
+    const columns = ['globalId', 'name', 'date', 'createdAt', 'updatedAt'];
     return [
-      ...[
-        'globalId',
-        'name',
-        'date',
-        'createdAt',
-        'updatedAt',
-      ].map((column) => ({ table: id, name: column, columns: [column] })),
-      { table: events, name: 'at_system_id', columns: ['at', 'system', 'id'] },
+      ...columns.map((column) => ({
+        table: id,
+        name: column,
+        columns: [column],
+      })),
+      // for searching/replaying history across records in order
+      {
+        table: `${id}Events`,
+        name: 'at_system_id',
+        columns: ['at', 'system', 'id'],
+      },
     ];
+  }
+
+  private columnList(columns: string[]): string {
+    return `(${columns.map((c) => this.conn.escapeId(c)).join(', ')})`;
+  }
+
+  /** KEY clauses for a table's indexes. */
+  private tableKeys(id: string, table: string): string {
+    return this.indexSpecs(id)
+      .filter((spec) => spec.table === table)
+      .map(
+        ({ name, columns }) =>
+          `KEY ${this.conn.escapeId(name)} ${this.columnList(columns)},`,
+      )
+      .join('\n');
   }
 
   /** Indexes on a table, with their columns in order. */
@@ -182,30 +219,8 @@ export class MariadbConnection implements DbConnection {
     options?: ListOptions,
   ): Promise<[DbDocument[], number?]> {
     const conditions: string[] = [];
-    const params: Array<string | Date> = [];
-
-    if (globalId) {
-      conditions.push('globalId = ?');
-      params.push(globalId);
-    } else if (options?.globalIdPrefix) {
-      const escaped = options.globalIdPrefix.replace(/[%_\\]/g, '\\$&');
-      conditions.push('globalId LIKE ?');
-      params.push(`${escaped}%`);
-    }
-
-    if (options?.system) {
-      conditions.push('system = ?');
-      params.push(options.system);
-    }
-
-    if (options?.name) {
-      conditions.push('name = ?');
-      params.push(options.name);
-    } else if (options?.namePrefix) {
-      const escaped = options.namePrefix.replace(/[%_\\]/g, '\\$&');
-      conditions.push('name LIKE ?');
-      params.push(`${escaped}%`);
-    }
+    const params: unknown[] = [];
+    this.addRecordFilters(conditions, params, globalId, options, '');
 
     if (options?.date) {
       conditions.push('date = ?');
@@ -335,23 +350,27 @@ export class MariadbConnection implements DbConnection {
   ): Promise<[DbEvent[], string?]> {
     const conditions: string[] = [];
     const params: unknown[] = [];
+
+    // events have their own system; only join records to filter by their other fields
+    const recordFilters = !!(
+      globalId ||
+      options?.globalIdPrefix ||
+      options?.name ||
+      options?.namePrefix
+    );
+    const joinRecords = recordFilters || !!options?.updatedAfter;
     this.addRecordFilters(
       conditions,
       params,
-      globalId || options?.globalId,
+      globalId,
       options,
+      joinRecords ? 'd.' : 'e.',
     );
 
     if (options?.updatedAfter) {
-      // deletes don't always bump updatedAt, so check both
-      conditions.push('(d.updatedAt >= ? OR d.deletedAt >= ?)');
-      params.push(options.updatedAfter, options.updatedAfter);
-    } else if (options?.after) {
-      // records can't have events after their last update
-      conditions.push('d.updatedAt > ?');
-      params.push(options.after);
+      conditions.push('d.updatedAt >= ?');
+      params.push(options.updatedAfter);
     }
-
     if (options?.after) {
       conditions.push('e.at > ?');
       params.push(options.after);
@@ -374,22 +393,23 @@ export class MariadbConnection implements DbConnection {
     const pageSize = Number(options?.pageSize || 100);
     const dir = options?.asc ? 'ASC' : 'DESC';
 
-    // Without a selective filter on records, MariaDB may choose to scan every record
-    // and sort all of their events for each page (it ignores the LIMIT when ordering joins).
-    // Reading events in index order first lets it stop at the page size.
-    const selective =
-      globalId ||
-      options?.globalId ||
-      options?.globalIdPrefix ||
-      options?.name ||
-      options?.namePrefix;
-    const join = selective ? 'INNER JOIN' : 'STRAIGHT_JOIN';
+    // Without a selective filter on records, read events in `at` order so MariaDB can stop at
+    // the page size. Otherwise (as it ignores the LIMIT when planning) it may read and sort
+    // every matching event for each page: from every record first when joined, or from the
+    // primary key's (system, id, at) prefix when filtering by system.
+    const join = recordFilters ? 'INNER JOIN' : 'STRAIGHT_JOIN';
+    const hint =
+      !joinRecords && options?.system ? 'IGNORE INDEX (PRIMARY)' : '';
 
     const results: DbEvent[] = await this.conn.query(
       `SELECT e.*
-       FROM ${this.conn.escapeId(`${collection}Events`)} e
-       ${join} ${this.conn.escapeId(collection)} d
-         ON e.system = d.system AND e.id = d.id
+       FROM ${this.conn.escapeId(`${collection}Events`)} e ${hint}
+       ${
+         joinRecords
+           ? `${join} ${this.conn.escapeId(collection)} d
+                ON e.system = d.system AND e.id = d.id`
+           : ''
+       }
        ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
        ORDER BY e.at ${dir}, e.system ${dir}, e.id ${dir}
        LIMIT ${pageSize}`,
@@ -403,14 +423,12 @@ export class MariadbConnection implements DbConnection {
     collection: string,
     refs: Array<Pick<Ref, 'system' | 'id'>>,
   ): Promise<DbDocument[]> {
-    if (!refs.length) {
-      return [];
-    }
+    const [condition, params] = this.refsCondition(refs);
     return await this.conn.query(
       `SELECT system, id, globalId, name, date, createdAt, updatedAt, deletedAt
        FROM ${this.conn.escapeId(collection)}
-       WHERE ${refs.map(() => '(system = ? AND id = ?)').join(' OR ')}`,
-      refs.flatMap(({ system, id }) => [system, id]),
+       WHERE ${condition}`,
+      params,
     );
   }
 
@@ -423,9 +441,9 @@ export class MariadbConnection implements DbConnection {
     const params: unknown[] = [];
     this.addRecordFilters(conditions, params, globalId, options);
 
-    if (options?.changedAfter) {
-      conditions.push('(d.updatedAt >= ? OR d.deletedAt >= ?)');
-      params.push(options.changedAfter, options.changedAfter);
+    if (options?.updatedAfter) {
+      conditions.push('d.updatedAt >= ?');
+      params.push(options.updatedAfter);
     }
     if (options?.updatedBefore) {
       conditions.push('d.updatedAt < ?');
@@ -465,10 +483,8 @@ export class MariadbConnection implements DbConnection {
     refs: Array<Pick<Ref, 'system' | 'id'>>,
     before: string,
   ): Promise<DbLastEvent[]> {
-    if (!refs.length) {
-      return [];
-    }
     const table = this.conn.escapeId(`${collection}Events`);
+    const [condition, params] = this.refsCondition(refs);
     // MIN/MAX of the primary key's last column can be read with a loose index scan
     const rows: Array<DbEvent & { firstAt: Date }> = await this.conn.query(
       `SELECT e.*, m.firstAt
@@ -476,11 +492,10 @@ export class MariadbConnection implements DbConnection {
        INNER JOIN (
          SELECT system, id, MAX(at) AS lastAt, MIN(at) AS firstAt
          FROM ${table}
-         WHERE (${refs.map(() => '(system = ? AND id = ?)').join(' OR ')})
-           AND at < ?
+         WHERE (${condition}) AND at < ?
          GROUP BY system, id
        ) m ON e.system = m.system AND e.id = m.id AND e.at = m.lastAt`,
-      [...refs.flatMap(({ system, id }) => [system, id]), before],
+      [...params, before],
     );
     return rows.map(({ firstAt, ...event }) => ({
       ...event,
@@ -488,38 +503,44 @@ export class MariadbConnection implements DbConnection {
     }));
   }
 
-  /** Filter records (aliased as `d`) by global id, system, and name. */
+  /** Filter records by global id, system, and name, with a table alias prefix (e.g. `d.`). */
   private addRecordFilters(
     conditions: string[],
     params: unknown[],
     globalId: string | undefined,
-    options?: {
-      system?: string;
-      globalIdPrefix?: string;
-      name?: string;
-      namePrefix?: string;
-    },
+    options: RecordFilters | undefined,
+    alias = 'd.',
   ): void {
     if (globalId) {
-      conditions.push('d.globalId = ?');
+      conditions.push(`${alias}globalId = ?`);
       params.push(globalId);
     } else if (options?.globalIdPrefix) {
-      conditions.push('d.globalId LIKE ?');
-      params.push(`${options.globalIdPrefix.replace(/[%_\\]/g, '\\$&')}%`);
+      conditions.push(`${alias}globalId LIKE ?`);
+      params.push(likePrefix(options.globalIdPrefix));
     }
 
     if (options?.system) {
-      conditions.push('d.system = ?');
+      conditions.push(`${alias}system = ?`);
       params.push(options.system);
     }
 
     if (options?.name) {
-      conditions.push('d.name = ?');
+      conditions.push(`${alias}name = ?`);
       params.push(options.name);
     } else if (options?.namePrefix) {
-      conditions.push('d.name LIKE ?');
-      params.push(`${options.namePrefix.replace(/[%_\\]/g, '\\$&')}%`);
+      conditions.push(`${alias}name LIKE ?`);
+      params.push(likePrefix(options.namePrefix));
     }
+  }
+
+  /** Match any of some records; MariaDB reads these as primary key ranges. */
+  private refsCondition(
+    refs: Array<Pick<Ref, 'system' | 'id'>>,
+  ): [string, unknown[]] {
+    return [
+      refs.map(() => '(system = ? AND id = ?)').join(' OR '),
+      refs.flatMap(({ system, id }) => [system, id]),
+    ];
   }
 
   /**
@@ -611,7 +632,8 @@ export class MariadbConnection implements DbConnection {
     const existing = await this.load(ref, false, true);
 
     const params: Array<string | Date> = [];
-    let deletedAtExpr = 'now()';
+    // with milliseconds, like the other timestamps (now() is whole seconds)
+    let deletedAtExpr = 'now(3)';
     if (options?.deletedAt) {
       deletedAtExpr = '?';
       params.push(this.formatDatetime(options.deletedAt));
@@ -674,12 +696,8 @@ export class MariadbConnection implements DbConnection {
          createdAt TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
          updatedAt TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
          deletedAt TIMESTAMP(3) NULL DEFAULT NULL,
-         PRIMARY KEY (system, id),
-         KEY (globalId),
-         KEY (name),
-         KEY (date),
-         Key (createdAt),
-         Key (updatedAt)
+         ${this.tableKeys(id, id)}
+         PRIMARY KEY (system, id)
        )
        ENGINE=InnoDB DEFAULT CHARSET=utf8
        ${this.partitioned ? 'PARTITION BY KEY (system)' : ''}`,
@@ -697,7 +715,7 @@ export class MariadbConnection implements DbConnection {
          name VARCHAR(255),
          changes JSON,
          PRIMARY KEY (system, id, at),
-         KEY at_system_id (at, system, id),
+         ${this.tableKeys(id, table)}
          CONSTRAINT ${this.conn.escapeId(constraint)} FOREIGN KEY (system, id)
          REFERENCES ${this.conn.escapeId(id)} (system, id)
          ON DELETE CASCADE ON UPDATE CASCADE

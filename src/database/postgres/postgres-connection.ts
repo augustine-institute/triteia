@@ -7,6 +7,7 @@ import {
   HistoryOptions,
   DbSearchHistoryOptions,
   DbSearchDocumentsOptions,
+  RecordFilters,
 } from '../../interfaces';
 import {
   Collection,
@@ -26,9 +27,12 @@ import {
   CollectionMigration,
   ExistingIndex,
   IndexSpec,
-  IndexStatus,
-  findCoveringIndex,
+  assertCollectionExists,
+  collectionTables,
+  migrateIndexes,
+  warnMissingIndexes,
 } from '../indexes';
+import { likePrefix } from '../sql';
 
 export class PostgresConnection implements DbConnection {
   private readonly logger = new Logger(PostgresConnection.name);
@@ -41,7 +45,7 @@ export class PostgresConnection implements DbConnection {
 
   async initialize({ id }: CollectionInput): Promise<Collection> {
     const existed = new Set<string>();
-    for (const table of [id, `${id}Events`]) {
+    for (const table of collectionTables(id)) {
       if (await this.tableExists(table)) {
         existed.add(table);
       }
@@ -55,58 +59,67 @@ export class PostgresConnection implements DbConnection {
     for (const spec of specs.filter((s) => !existed.has(s.table))) {
       await this.createIndex(spec, false);
     }
-    const missing = await this.findMissingIndexes(
+    await warnMissingIndexes(
+      this.logger,
+      id,
       specs.filter((s) => existed.has(s.table)),
+      (table) => this.loadIndexes(table),
     );
-    if (missing.length) {
-      this.logger.warn(
-        `Collection "${id}" is missing indexes on ${missing
-          .map((s) => `${s.table} (${s.columns.join(', ')})`)
-          .join(', ')}; use POST /collections/${id}:migrate to add them`,
-      );
-    }
     return { id };
   }
 
   async migrate(id: string): Promise<CollectionMigration> {
-    for (const table of [id, `${id}Events`]) {
-      if (!(await this.tableExists(table))) {
-        throw new NotFoundException(`Collection "${id}" does not exist`);
-      }
+    await assertCollectionExists(id, (table) => this.tableExists(table));
+    const partitioned = new Map<string, boolean>();
+    const indexes = await migrateIndexes(
+      this.logger,
+      this.indexSpecs(id),
+      (table) => this.loadIndexes(table),
+      async (spec, existing) => {
+        // concurrent builds aren't supported on partitioned tables
+        if (!partitioned.has(spec.table)) {
+          partitioned.set(spec.table, await this.isPartitioned(spec.table));
+        }
+        const concurrently = !partitioned.get(spec.table);
+        if (!concurrently) {
+          this.logger.warn(
+            `Building index ${spec.name} on partitioned table ${spec.table}, which blocks writes until finished`,
+          );
+        }
+        // a failed concurrent build leaves an invalid index, which IF NOT EXISTS would skip
+        if (
+          existing.some((index) => index.name === spec.name && !index.valid)
+        ) {
+          this.logger.warn(`Rebuilding invalid index ${spec.name}`);
+          await this.conn.query(
+            `DROP INDEX ${concurrently ? 'CONCURRENTLY' : ''} IF EXISTS
+             ${this.conn.escapeIdentifier(spec.name)}`,
+          );
+        }
+        await this.createIndex(spec, concurrently);
+      },
+    );
+    return { id, indexes, repairedRecords: await this.repairUpdatedAt(id) };
+  }
+
+  /**
+   * Move updatedAt forward to the record's deletion where it's behind.
+   *
+   * Deletes didn't use to update it here. (Saves always set it, so events can't be later.)
+   */
+  private async repairUpdatedAt(id: string): Promise<number> {
+    // only past deletions, matching deletes which set updatedAt to the current time
+    const { rowCount } = await this.conn.query(
+      `UPDATE ${this.conn.escapeIdentifier(id)}
+       SET "updatedAt" = "deletedAt"
+       WHERE "deletedAt" > "updatedAt" AND "deletedAt" <= now()`,
+    );
+    if (rowCount) {
+      this.logger.log(
+        `Moved updatedAt forward on ${rowCount} records in ${id}`,
+      );
     }
-
-    const indexes: IndexStatus[] = [];
-    for (const spec of this.indexSpecs(id)) {
-      const existing = await this.loadIndexes(spec.table);
-      const covering = findCoveringIndex(spec, existing);
-      if (covering) {
-        indexes.push({ ...spec, name: covering.name, status: 'exists' });
-        continue;
-      }
-
-      // concurrent builds aren't supported on partitioned tables
-      const concurrently = !(await this.isPartitioned(spec.table));
-      if (!concurrently) {
-        this.logger.warn(
-          `Building index ${spec.name} on partitioned table ${spec.table}, which blocks writes until finished`,
-        );
-      }
-      // a failed concurrent build leaves an invalid index, which IF NOT EXISTS would skip
-      if (existing.some((index) => index.name === spec.name && !index.valid)) {
-        this.logger.warn(`Rebuilding invalid index ${spec.name}`);
-        await this.conn.query(
-          `DROP INDEX ${concurrently ? 'CONCURRENTLY' : ''} IF EXISTS
-           ${this.conn.escapeIdentifier(spec.name)}`,
-        );
-      }
-
-      this.logger.log(`Building index ${spec.name} on ${spec.table}`);
-      const start = Date.now();
-      await this.createIndex(spec, concurrently);
-      this.logger.log(`Built index ${spec.name} in ${Date.now() - start}ms`);
-      indexes.push({ ...spec, status: 'created' });
-    }
-    return { id, indexes };
+    return rowCount ?? 0;
   }
 
   /** Indexes a collection should have, besides primary keys. */
@@ -139,16 +152,6 @@ export class PostgresConnection implements DbConnection {
        ON ${this.conn.escapeIdentifier(table)}
          (${columns.map((c) => this.conn.escapeIdentifier(c)).join(', ')})`,
     );
-  }
-
-  private async findMissingIndexes(specs: IndexSpec[]): Promise<IndexSpec[]> {
-    const missing: IndexSpec[] = [];
-    for (const spec of specs) {
-      if (!findCoveringIndex(spec, await this.loadIndexes(spec.table))) {
-        missing.push(spec);
-      }
-    }
-    return missing;
   }
 
   /** Plain (non-partial, non-expression) indexes on a table, with their columns in order. */
@@ -230,30 +233,8 @@ export class PostgresConnection implements DbConnection {
     options?: ListOptions,
   ): Promise<[DbDocument[], number?]> {
     const conditions: string[] = [];
-    const params: Array<string | Date> = [];
-
-    if (globalId) {
-      params.push(globalId);
-      conditions.push(`"globalId" = $${params.length}`);
-    } else if (options?.globalIdPrefix) {
-      const escaped = options.globalIdPrefix.replace(/[%_\\]/g, '\\$&');
-      params.push(`${escaped}%`);
-      conditions.push(`"globalId" LIKE $${params.length}`);
-    }
-
-    if (options?.system) {
-      params.push(options.system);
-      conditions.push(`system = $${params.length}`);
-    }
-
-    if (options?.name) {
-      params.push(options.name);
-      conditions.push(`name = $${params.length}`);
-    } else if (options?.namePrefix) {
-      const escaped = options.namePrefix.replace(/[%_\\]/g, '\\$&');
-      params.push(`${escaped}%`);
-      conditions.push(`name LIKE $${params.length}`);
-    }
+    const params: unknown[] = [];
+    this.addRecordFilters(conditions, params, globalId, options, '');
 
     if (options?.date) {
       params.push(options.date);
@@ -381,23 +362,26 @@ export class PostgresConnection implements DbConnection {
   ): Promise<[DbEvent[], string?]> {
     const conditions: string[] = [];
     const params: unknown[] = [];
+
+    // events have their own system; only join records to filter by their other fields
+    const joinRecords = !!(
+      globalId ||
+      options?.globalIdPrefix ||
+      options?.name ||
+      options?.namePrefix ||
+      options?.updatedAfter
+    );
     this.addRecordFilters(
       conditions,
       params,
-      globalId || options?.globalId,
+      globalId,
       options,
+      joinRecords ? 'd.' : 'e.',
     );
 
     if (options?.updatedAfter) {
-      // deletes don't bump "updatedAt", so check both
       params.push(options.updatedAfter);
-      conditions.push(
-        `(d."updatedAt" >= $${params.length} OR d."deletedAt" >= $${params.length})`,
-      );
-    } else if (options?.after) {
-      // records can't have events after their last update
-      params.push(options.after);
-      conditions.push(`d."updatedAt" > $${params.length}`);
+      conditions.push(`d."updatedAt" >= $${params.length}`);
     }
 
     if (options?.after) {
@@ -426,8 +410,12 @@ export class PostgresConnection implements DbConnection {
     const { rows } = await this.conn.query<DbEvent>(
       `SELECT e.*
        FROM ${this.conn.escapeIdentifier(`${collection}Events`)} e
-       INNER JOIN ${this.conn.escapeIdentifier(collection)} d
-         ON e.system = d.system AND e.id = d.id
+       ${
+         joinRecords
+           ? `INNER JOIN ${this.conn.escapeIdentifier(collection)} d
+                ON e.system = d.system AND e.id = d.id`
+           : ''
+       }
        ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
        ORDER BY e.at ${dir}, e.system ${dir}, e.id ${dir}
        LIMIT ${pageSize}`,
@@ -441,16 +429,13 @@ export class PostgresConnection implements DbConnection {
     collection: string,
     refs: Array<Pick<Ref, 'system' | 'id'>>,
   ): Promise<DbDocument[]> {
-    if (!refs.length) {
-      return [];
-    }
     const { rows } = await this.conn.query<DbDocument>(
       `SELECT d.system, d.id, d."globalId", d.name, d.date,
          d."createdAt", d."updatedAt", d."deletedAt"
        FROM ${this.conn.escapeIdentifier(collection)} d
        INNER JOIN unnest($1::text[], $2::text[]) AS r(system, id)
          ON d.system = r.system AND d.id = r.id`,
-      [refs.map((r) => r.system), refs.map((r) => r.id)],
+      this.refsParams(refs),
     );
     return rows;
   }
@@ -464,11 +449,9 @@ export class PostgresConnection implements DbConnection {
     const params: unknown[] = [];
     this.addRecordFilters(conditions, params, globalId, options);
 
-    if (options?.changedAfter) {
-      params.push(options.changedAfter);
-      conditions.push(
-        `(d."updatedAt" >= $${params.length} OR d."deletedAt" >= $${params.length})`,
-      );
+    if (options?.updatedAfter) {
+      params.push(options.updatedAfter);
+      conditions.push(`d."updatedAt" >= $${params.length}`);
     }
     if (options?.updatedBefore) {
       params.push(options.updatedBefore);
@@ -509,9 +492,6 @@ export class PostgresConnection implements DbConnection {
     refs: Array<Pick<Ref, 'system' | 'id'>>,
     before: string,
   ): Promise<DbLastEvent[]> {
-    if (!refs.length) {
-      return [];
-    }
     const table = this.conn.escapeIdentifier(`${collection}Events`);
     // each lookup is a short backwards scan of the primary key
     const { rows } = await this.conn.query<DbLastEvent>(
@@ -526,45 +506,46 @@ export class PostgresConnection implements DbConnection {
          ORDER BY x.at DESC
          LIMIT 1
        ) e`,
-      [refs.map((r) => r.system), refs.map((r) => r.id), before],
+      [...this.refsParams(refs), before],
     );
     return rows;
   }
 
-  /** Filter records (aliased as `d`) by global id, system, and name. */
+  /** Filter records by global id, system, and name, with a table alias prefix (e.g. `d.`). */
   private addRecordFilters(
     conditions: string[],
     params: unknown[],
     globalId: string | undefined,
-    options?: {
-      system?: string;
-      globalIdPrefix?: string;
-      name?: string;
-      namePrefix?: string;
-    },
+    options: RecordFilters | undefined,
+    alias = 'd.',
   ): void {
     if (globalId) {
       params.push(globalId);
-      conditions.push(`d."globalId" = $${params.length}`);
+      conditions.push(`${alias}"globalId" = $${params.length}`);
     } else if (options?.globalIdPrefix) {
-      const escaped = options.globalIdPrefix.replace(/[%_\\]/g, '\\$&');
-      params.push(`${escaped}%`);
-      conditions.push(`d."globalId" LIKE $${params.length}`);
+      params.push(likePrefix(options.globalIdPrefix));
+      conditions.push(`${alias}"globalId" LIKE $${params.length}`);
     }
 
     if (options?.system) {
       params.push(options.system);
-      conditions.push(`d.system = $${params.length}`);
+      conditions.push(`${alias}system = $${params.length}`);
     }
 
     if (options?.name) {
       params.push(options.name);
-      conditions.push(`d.name = $${params.length}`);
+      conditions.push(`${alias}name = $${params.length}`);
     } else if (options?.namePrefix) {
-      const escaped = options.namePrefix.replace(/[%_\\]/g, '\\$&');
-      params.push(`${escaped}%`);
-      conditions.push(`d.name LIKE $${params.length}`);
+      params.push(likePrefix(options.namePrefix));
+      conditions.push(`${alias}name LIKE $${params.length}`);
     }
+  }
+
+  /** Arrays of systems and ids, to `unnest($1::text[], $2::text[])` as records. */
+  private refsParams(
+    refs: Array<Pick<Ref, 'system' | 'id'>>,
+  ): [string[], string[]] {
+    return [refs.map((r) => r.system), refs.map((r) => r.id)];
   }
 
   /** Keyset pagination with a row comparison on (time, system, id) columns. */
@@ -650,7 +631,7 @@ export class PostgresConnection implements DbConnection {
 
     const { rows } = await this.conn.query(
       `UPDATE ${this.conn.escapeIdentifier(ref.collection)}
-       SET "deletedAt" = ${deletedAtExpr}
+       SET "deletedAt" = ${deletedAtExpr}, "updatedAt" = now()
        WHERE system = $1 AND id = $2
          AND "deletedAt" IS NULL
        RETURNING *`,

@@ -18,15 +18,14 @@ export class LogPublisher implements OnModuleInit {
 
   async emit({ op, document, replay }: AppEventTypes['document']) {
     const { content, event, ...meta } = document;
-    const flags = replay ? { replay } : {};
     if (this.level === 'full') {
-      this.logger.log(JSON.stringify({ op, ...flags, ...document }));
+      this.logger.log(JSON.stringify({ op, replay, ...document }));
     } else if (this.level === 'event') {
-      this.logger.log(JSON.stringify({ op, ...flags, event, ...meta }));
+      this.logger.log(JSON.stringify({ op, replay, event, ...meta }));
     } else if (this.level === 'meta') {
-      this.logger.log(JSON.stringify({ op, ...flags, ...meta }));
+      this.logger.log(JSON.stringify({ op, replay, ...meta }));
     } else {
-      this.logger.log(JSON.stringify({ op, ...flags, uri: meta.uri }));
+      this.logger.log(JSON.stringify({ op, replay, uri: meta.uri }));
     }
   }
 }

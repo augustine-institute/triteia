@@ -31,7 +31,7 @@ export class MockdbService extends DatabaseService {
   }
 
   async migrate(id: string): Promise<CollectionMigration> {
-    return { id, indexes: [] };
+    return { id, indexes: [], repairedRecords: 0 };
   }
 
   async getCollections(): Promise<CollectionSummary[]> {

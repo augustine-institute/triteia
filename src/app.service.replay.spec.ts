@@ -113,7 +113,7 @@ describe('AppService replay', () => {
         'g1',
         expect.objectContaining({
           system: 'sys',
-          changedAfter: t(1).toISOString(),
+          updatedAfter: t(1).toISOString(),
           updatedBefore: expect.any(String),
           pageSize: 1000,
         }),
@@ -177,7 +177,7 @@ describe('AppService replay', () => {
         .mockResolvedValue([lastEvent('a', t(100), false)]);
       const loadHistory = jest.spyOn(db, 'loadHistory');
 
-      const result = await service.replayHistory(ref, undefined, {
+      const result = await service.replayHistory(ref, {
         latest: true,
       });
 
@@ -193,7 +193,7 @@ describe('AppService replay', () => {
       jest.spyOn(db, 'load').mockResolvedValue(doc('a', { updatedAt: t(1) }));
       const loadLastEvents = jest.spyOn(db, 'loadLastEvents');
 
-      const result = await service.replayHistory(ref, undefined, {
+      const result = await service.replayHistory(ref, {
         latest: true,
         after: t(2).toISOString(),
       });
@@ -384,7 +384,7 @@ describe('AppService replay', () => {
         .spyOn(db, 'loadHistory')
         .mockResolvedValue([[event('a', t(0), 'a0')], undefined]);
 
-      await service.replayHistory(ref, undefined, {
+      await service.replayHistory(ref, {
         after: t(5).toISOString(),
       });
 

@@ -10,7 +10,7 @@ import {
  *
  * Query values are always strings, so without parsing, "false" is truthy.
  */
-export const BOOLEAN_QUERY_OPTIONS = [
+const BOOLEAN_QUERY_OPTIONS = [
   'asc',
   'deleted',
   'withContent',
@@ -44,10 +44,7 @@ export class QueryBooleansPipe implements PipeTransform {
   }
 }
 
-export function parseBoolean(
-  name: string,
-  value: unknown,
-): boolean | undefined {
+function parseBoolean(name: string, value: unknown): boolean | undefined {
   if (value === undefined || typeof value === 'boolean') {
     return value;
   }

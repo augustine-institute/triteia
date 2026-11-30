@@ -13,7 +13,8 @@ import {
   SearchHistoryOptions,
   ReplayHistoryOptions,
   ReplaySearchHistoryOptions,
-  DbSearchDocumentsOptions,
+  ReplayOptions,
+  RecordFilters,
   Ref,
 } from './interfaces';
 import {
@@ -30,6 +31,7 @@ import {
 import { DatabaseService } from './database/database.service';
 import { CollectionMigration } from './database/indexes';
 import { AppEvents } from './events/app.events';
+import { MinHeap } from './min-heap';
 import { CollectionSummary, DbDocument, DbEvent } from './database/interfaces';
 
 type AnyRecord = Record<string | number | symbol, unknown>;
@@ -54,24 +56,20 @@ interface ReplayState {
   deleteDone?: boolean;
 }
 
-function replayKey({ system, id }: { system: string; id: string }): string {
-  return JSON.stringify([system, id]);
+/** Shared state of one replay request. */
+interface ReplayContext {
+  collection: string;
+  range: ReplayRange;
+  /** Milliseconds to wait after each emitted event. */
+  delay: number;
+  states: Map<string, ReplayState>;
+  /** Records with a deletion yet to be emitted, by deletedAt. */
+  pendingDeletes: MinHeap<ReplayState>;
+  replayed: number;
 }
 
-/** Insert into an array which is already sorted by some date. */
-function insertSorted<T>(items: T[], item: T, by: (item: T) => Date): void {
-  const value = by(item);
-  let low = 0;
-  let high = items.length;
-  while (low < high) {
-    const mid = (low + high) >>> 1;
-    if (by(items[mid]) <= value) {
-      low = mid + 1;
-    } else {
-      high = mid;
-    }
-  }
-  items.splice(low, 0, item);
+function replayKey({ system, id }: { system: string; id: string }): string {
+  return JSON.stringify([system, id]);
 }
 
 @Injectable()
@@ -148,6 +146,13 @@ export class AppService {
       }
 
       const { event: eventInput, ...docInput } = input;
+      if (existing && eventInput?.name && !docInput.updatedAt) {
+        // the db leaves updatedAt alone when nothing else changed, but the event still needs
+        // a new time; keep updatedAt as the time of the record's last event
+        docInput.updatedAt = new Date(
+          Math.max(Date.now(), existing.updatedAt.getTime() + 1),
+        );
+      }
       const dbDocument = existing
         ? await conn.update(ref, docInput)
         : await conn.create(ref.collection, docInput);
@@ -217,7 +222,7 @@ export class AppService {
       globalId,
       options,
     );
-    return { events, nextPageToken: nextPageToken?.toString() };
+    return { events, nextPageToken };
   }
 
   /**
@@ -228,57 +233,26 @@ export class AppService {
    */
   async replayHistory(
     ref: Ref,
-    delay?: number,
     options?: ReplayHistoryOptions,
   ): Promise<{ replayed: number }> {
-    const { after, before, latest } = options || {};
-    if (latest) {
-      return this.replayLatestDocument(ref, after, before, delay);
+    const ctx = this.replayContext(ref.collection, options);
+    const doc = await this.database.load(ref, true);
+    if (options?.latest) {
+      return this.replayLatestDocument(ctx, doc);
     }
-    const range = this.replayRange(after, before);
 
-    const state: ReplayState = {
-      doc: await this.database.load(ref, true),
-    };
-    const pendingDeletes: ReplayState[] = state.doc.deletedAt ? [state] : [];
-    let replayed = 0;
-
-    let pageToken: string | undefined;
-    do {
-      const [events, nextPageToken] = await this.database.loadHistory(ref, {
-        before: range.before.toISOString(),
-        asc: true,
-        pageSize: REPLAY_PAGE_SIZE,
-        pageToken,
-      });
-      pageToken = nextPageToken;
-
-      for (const event of events) {
-        replayed += await this.replayDeletesBefore(
-          ref.collection,
-          pendingDeletes,
-          event.at,
-          range,
-          delay,
-        );
-        replayed += await this.replayEvent(
-          ref.collection,
-          state,
-          event,
-          range,
-          delay,
-        );
-      }
-    } while (pageToken);
-
-    replayed += await this.replayDeletesBefore(
-      ref.collection,
-      pendingDeletes,
-      undefined,
-      range,
-      delay,
+    const state = this.addReplayState(ctx, replayKey(ref), doc);
+    return this.replayEvents(
+      ctx,
+      (pageToken) =>
+        this.database.loadHistory(ref, {
+          before: ctx.range.before.toISOString(),
+          asc: true,
+          pageSize: REPLAY_PAGE_SIZE,
+          pageToken,
+        }),
+      () => state,
     );
-    return { replayed };
   }
 
   /**
@@ -291,107 +265,45 @@ export class AppService {
     collection: string,
     globalId?: string,
     options?: ReplaySearchHistoryOptions,
-    delay?: number,
   ): Promise<{ replayed: number }> {
-    const { after, before, latest, ...filters } = options || {};
-    const { system, globalIdPrefix, name, namePrefix } = filters;
+    const ctx = this.replayContext(collection, options);
+    const { after, latest, system, globalIdPrefix, name, namePrefix } =
+      options || {};
+    const filters: RecordFilters = { system, globalIdPrefix, name, namePrefix };
     if (latest) {
-      return this.replayLatestDocuments(
-        collection,
-        globalId,
-        { system, globalIdPrefix, name, namePrefix },
-        after,
-        before,
-        delay,
-      );
+      return this.replayLatestDocuments(ctx, globalId, filters, after);
     }
-    const range = this.replayRange(after, before);
 
-    const states = new Map<string, ReplayState>();
-    /** Records with a deletion yet to be emitted, ordered by deletedAt. */
-    const pendingDeletes: ReplayState[] = [];
-    let replayed = 0;
-
-    let pageToken: string | undefined;
-    do {
-      const [events, nextPageToken] = await this.database.searchHistory(
-        collection,
-        globalId,
-        {
-          system,
-          globalIdPrefix,
-          name,
-          namePrefix,
+    return this.replayEvents(
+      ctx,
+      async (pageToken) => {
+        const page = await this.database.searchHistory(collection, globalId, {
+          ...filters,
           updatedAfter: after,
-          before: range.before.toISOString(),
+          before: ctx.range.before.toISOString(),
           asc: true,
           pageSize: REPLAY_PAGE_SIZE,
           pageToken,
-        },
-      );
-      pageToken = nextPageToken;
-
-      await this.loadReplayStates(collection, events, states, pendingDeletes);
-
-      for (const event of events) {
-        const state = states.get(replayKey(event));
-        if (!state) {
-          throw new Error(`Replay state not loaded for ${replayKey(event)}`);
-        }
-        replayed += await this.replayDeletesBefore(
-          collection,
-          pendingDeletes,
-          event.at,
-          range,
-          delay,
-        );
-        replayed += await this.replayEvent(
-          collection,
-          state,
-          event,
-          range,
-          delay,
-        );
-      }
-    } while (pageToken);
-
-    replayed += await this.replayDeletesBefore(
-      collection,
-      pendingDeletes,
-      undefined,
-      range,
-      delay,
+        });
+        await this.loadReplayStates(ctx, page[0]);
+        return page;
+      },
+      (event) => ctx.states.get(replayKey(event)) as ReplayState,
     );
-    return { replayed };
   }
 
   /** Re-emit the current state of a record, as its last event (or deletion). */
   private async replayLatestDocument(
-    ref: Ref,
-    after?: string,
-    before?: string,
-    delay?: number,
+    ctx: ReplayContext,
+    doc: DbDocument,
   ): Promise<{ replayed: number }> {
-    const { after: afterDate, before: start } = this.latestReplayRange(
-      after,
-      before,
-    );
-    const doc = await this.database.load(ref, true);
-    const changedAt = Math.max(
-      doc.updatedAt?.getTime() ?? 0,
-      doc.deletedAt?.getTime() ?? 0,
-    );
-    if (afterDate && changedAt < afterDate.getTime()) {
-      return { replayed: 0 };
+    const changedAt = doc.updatedAt.getTime();
+    if (!ctx.range.after || changedAt >= ctx.range.after.getTime()) {
+      // no time bound on the record itself; it's emitted as it is now
+      const start = Math.max(ctx.range.before.getTime(), changedAt + 1);
+      await this.replayLatest(ctx, [doc], new Date(start));
     }
-    // no time bound on the record itself; it's emitted as it is now
-    const replayed = await this.replayLatest(
-      ref.collection,
-      [doc],
-      new Date(Math.max(start.getTime(), changedAt + 1)),
-      delay,
-    );
-    return { replayed };
+    return { replayed: ctx.replayed };
   }
 
   /**
@@ -401,57 +313,41 @@ export class AppService {
    * already being emitted as they happen.
    */
   private async replayLatestDocuments(
-    collection: string,
+    ctx: ReplayContext,
     globalId: string | undefined,
-    filters: Pick<
-      DbSearchDocumentsOptions,
-      'system' | 'globalIdPrefix' | 'name' | 'namePrefix'
-    >,
+    filters: RecordFilters,
     after?: string,
-    before?: string,
-    delay?: number,
   ): Promise<{ replayed: number }> {
-    const { before: start } = this.latestReplayRange(after, before);
-    let replayed = 0;
+    const start = ctx.range.before;
     let pageToken: string | undefined;
     do {
       const [docs, nextPageToken] = await this.database.searchDocuments(
-        collection,
+        ctx.collection,
         globalId,
         {
           ...filters,
-          changedAfter: after,
+          updatedAfter: after,
           updatedBefore: start.toISOString(),
           pageSize: REPLAY_PAGE_SIZE,
           pageToken,
         },
       );
       pageToken = nextPageToken;
-      replayed += await this.replayLatest(collection, docs, start, delay);
+      await this.replayLatest(ctx, docs, start);
     } while (pageToken);
-    return { replayed };
-  }
-
-  private latestReplayRange(after?: string, before?: string): ReplayRange {
-    if (before) {
-      throw new BadRequestException(
-        '`before` is not supported with `latest`, which replays the current state of each record',
-      );
-    }
-    return this.replayRange(after);
+    return { replayed: ctx.replayed };
   }
 
   /** Emit each record's current content, with its last event, or as deleted. */
   private async replayLatest(
-    collection: string,
+    ctx: ReplayContext,
     docs: DbDocument[],
     start: Date,
-    delay?: number,
-  ): Promise<number> {
+  ): Promise<void> {
     const isDeleted = (doc: DbDocument) =>
       !!doc.deletedAt && doc.deletedAt < start;
     const lastEvents = await this.database.loadLastEvents(
-      collection,
+      ctx.collection,
       docs
         .filter((doc) => !isDeleted(doc))
         .map(({ system, id }) => ({ system, id })),
@@ -461,29 +357,35 @@ export class AppService {
 
     for (const doc of docs) {
       if (isDeleted(doc)) {
-        const document = this.fromDbDocument(collection, {
+        await this.emitReplayed(ctx, 'deleted', {
           ...doc,
           updatedAt: doc.deletedAt,
         });
-        await this.emitReplayed('deleted', document, delay);
         continue;
       }
       const lastEvent = byKey.get(replayKey(doc));
       const { isFirst, ...event } = lastEvent ?? { isFirst: true };
-      const document = this.fromDbDocument(collection, {
+      await this.emitReplayed(ctx, isFirst ? 'created' : 'updated', {
         ...doc,
         // deleted after the replay started; that is emitted as it happens
         deletedAt: null,
         ...(lastEvent && { event }),
       });
-      await this.emitReplayed(isFirst ? 'created' : 'updated', document, delay);
     }
-    return docs.length;
   }
 
-  private replayRange(after?: string, before?: string): ReplayRange {
+  private replayContext(
+    collection: string,
+    { after, before, latest, delay }: ReplayOptions = {},
+  ): ReplayContext {
+    if (latest && before) {
+      throw new BadRequestException(
+        '`before` is not supported with `latest`, which replays the current state of each record',
+      );
+    }
     const range = {
       after: after ? new Date(after) : undefined,
+      // also the start of the replay, for `latest`
       before: before ? new Date(before) : new Date(),
     };
     if (
@@ -492,28 +394,63 @@ export class AppService {
     ) {
       throw new BadRequestException('Invalid after/before date');
     }
-    return range;
+    return {
+      collection,
+      range,
+      // query params are strings
+      delay: Number(delay) || 0,
+      states: new Map(),
+      pendingDeletes: new MinHeap((s) => (s.doc.deletedAt as Date).getTime()),
+      replayed: 0,
+    };
+  }
+
+  /** Apply pages of events in order, emitting deletions between them as they happened. */
+  private async replayEvents(
+    ctx: ReplayContext,
+    fetchPage: (pageToken?: string) => Promise<[DbEvent[], string?]>,
+    stateFor: (event: DbEvent) => ReplayState,
+  ): Promise<{ replayed: number }> {
+    let pageToken: string | undefined;
+    do {
+      const [events, nextPageToken] = await fetchPage(pageToken);
+      pageToken = nextPageToken;
+      for (const event of events) {
+        await this.replayDeletesBefore(ctx, event.at);
+        await this.replayEvent(ctx, stateFor(event), event);
+      }
+    } while (pageToken);
+    await this.replayDeletesBefore(ctx);
+    return { replayed: ctx.replayed };
+  }
+
+  private addReplayState(
+    ctx: ReplayContext,
+    key: string,
+    doc: DbDocument,
+  ): ReplayState {
+    const state: ReplayState = { doc };
+    ctx.states.set(key, state);
+    if (doc.deletedAt) {
+      ctx.pendingDeletes.push(state);
+    }
+    return state;
   }
 
   /** Batch load the metadata of records seen for the first time in this page. */
   private async loadReplayStates(
-    collection: string,
+    ctx: ReplayContext,
     events: DbEvent[],
-    states: Map<string, ReplayState>,
-    pendingDeletes: ReplayState[],
   ): Promise<void> {
     const missing = new Map<string, Pick<Ref, 'system' | 'id'>>();
     for (const { system, id } of events) {
       const key = replayKey({ system, id });
-      if (!states.has(key)) {
+      if (!ctx.states.has(key)) {
         missing.set(key, { system, id });
       }
     }
-    if (!missing.size) {
-      return;
-    }
 
-    const docs = await this.database.loadMany(collection, [
+    const docs = await this.database.loadMany(ctx.collection, [
       ...missing.values(),
     ]);
     const loaded = new Map(docs.map((doc) => [replayKey(doc), doc]));
@@ -523,71 +460,65 @@ export class AppService {
       if (!doc) {
         // e.g. case-insensitive collation where the event's id differs in case
         this.logger.warn(
-          `Loading record individually for replay: ${collection}/${ref.system}/${ref.id}`,
+          `Loading record individually for replay: ${ctx.collection}/${ref.system}/${ref.id}`,
         );
-        doc = await this.database.load({ collection, ...ref }, true);
+        doc = await this.database.load(
+          { collection: ctx.collection, ...ref },
+          true,
+        );
       }
-      const state: ReplayState = { doc };
-      states.set(key, state);
-      if (doc.deletedAt) {
-        insertSorted(pendingDeletes, state, (s) => s.doc.deletedAt as Date);
-      }
+      this.addReplayState(ctx, key, doc);
     }
   }
 
   /** Emit pending deletes which happened before some time (or all if undefined). */
   private async replayDeletesBefore(
-    collection: string,
-    pendingDeletes: ReplayState[],
-    at: Date | undefined,
-    range: ReplayRange,
-    delay?: number,
-  ): Promise<number> {
-    let replayed = 0;
+    ctx: ReplayContext,
+    at?: Date,
+  ): Promise<void> {
+    const { pendingDeletes, range } = ctx;
+    let state: ReplayState | undefined;
     while (
-      pendingDeletes.length &&
-      (!at || (pendingDeletes[0].doc.deletedAt as Date) < at)
+      (state = pendingDeletes.peek()) &&
+      (!at || (state.doc.deletedAt as Date) < at)
     ) {
-      const state = pendingDeletes.shift() as ReplayState;
+      pendingDeletes.pop();
       const deletedAt = state.doc.deletedAt as Date;
       if (
         (!range.after || deletedAt >= range.after) &&
         deletedAt < range.before
       ) {
-        const document = this.fromDbDocument(collection, {
+        await this.emitReplayed(ctx, 'deleted', {
           ...state.doc,
           content: state.content || {},
           updatedAt: deletedAt,
         });
-        await this.emitReplayed('deleted', document, delay);
-        replayed++;
       }
       state.deleteDone = true;
       state.content = undefined;
     }
-    return replayed;
   }
 
   /** Apply an event to a record's replay state, and emit it if in range. */
   private async replayEvent(
-    collection: string,
+    ctx: ReplayContext,
     state: ReplayState,
     event: DbEvent,
-    range: ReplayRange,
-    delay?: number,
-  ): Promise<number> {
+  ): Promise<void> {
     const { doc } = state;
     const isFirstEvent = !state.lastAt;
+    const emit = !ctx.range.after || event.at >= ctx.range.after;
 
     let previous = state.content;
     if (!previous && state.lastAt) {
-      // the content was released early; this shouldn't happen, but rebuild it to be safe
-      this.logger.warn(
-        `Rebuilding content during replay of ${collection}/${doc.system}/${doc.id}`,
+      // the content was released after the last update, but a later event exists,
+      // e.g. a named event saved without changes
+      this.logger.debug(
+        `Rebuilding content during replay of ${ctx.collection}/${doc.system}/${doc.id}`,
       );
       previous = (
         await this.loadContentAt(
-          { collection, system: doc.system, id: doc.id },
+          { collection: ctx.collection, system: doc.system, id: doc.id },
           state.lastAt.toISOString(),
         )
       ).content;
@@ -597,7 +528,8 @@ export class AppService {
       previous || {},
       jsonpatch.deepClone(event.changes) as jsonpatch.Operation[],
       true,
-      false,
+      // only copy content which will be emitted; earlier states are never shared
+      !emit,
     ).newDocument;
     state.lastAt = event.at;
 
@@ -606,36 +538,31 @@ export class AppService {
     const deletePending = doc.deletedAt && !state.deleteDone;
     state.content = lastEvent && !deletePending ? undefined : content;
 
-    if (range.after && event.at < range.after) {
-      return 0;
+    if (emit) {
+      // note: this does not get metadata at that time (id, globalId, etc)
+      await this.emitReplayed(ctx, isFirstEvent ? 'created' : 'updated', {
+        ...doc,
+        content,
+        updatedAt: event.at,
+        deletedAt:
+          doc.deletedAt && doc.deletedAt < event.at ? doc.deletedAt : null,
+        event,
+      });
     }
-
-    // note: this does not get metadata at that time (id, globalId, etc)
-    const document = this.fromDbDocument(collection, {
-      ...doc,
-      content,
-      updatedAt: event.at,
-      deletedAt:
-        doc.deletedAt && doc.deletedAt < event.at ? doc.deletedAt : null,
-      event,
-    });
-    await this.emitReplayed(
-      isFirstEvent ? 'created' : 'updated',
-      document,
-      delay,
-    );
-    return 1;
   }
 
   /** Emit and wait for publishers, so a replay can't overwhelm the broker or memory. */
   private async emitReplayed(
+    ctx: ReplayContext,
     op: 'created' | 'updated' | 'deleted',
-    document: Document,
-    delay?: number,
+    // record fields, as accepted by fromDbDocument
+    doc: object,
   ): Promise<void> {
+    const document = this.fromDbDocument(ctx.collection, doc);
     await this.appEvents.emit('document', { op, document, replay: true });
-    if (delay && delay > 0) {
-      await new Promise((resolve) => setTimeout(resolve, delay));
+    ctx.replayed++;
+    if (ctx.delay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, ctx.delay));
     }
   }
 

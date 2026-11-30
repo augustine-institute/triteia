@@ -147,6 +147,40 @@ describe('AppService', () => {
     expect(event.at.getTime()).toBeGreaterThanOrEqual(before);
   });
 
+  describe('updatedAt of named events', () => {
+    const id = 'mock-1234';
+    const ref = { collection, system, id };
+
+    const saveNamed = async (updatedAt: Date, event?: { name: string }) => {
+      const existing = { ...(await db.load(ref)), updatedAt };
+      dbSpy.load.mockResolvedValueOnce(existing);
+      const { name, content } = existing;
+      await service.save(ref, { system, id, name, content, event });
+      return dbSpy.update.mock.calls[0][1];
+    };
+
+    it('sets updatedAt, so it stays the time of the last event', async () => {
+      const before = Date.now();
+      const input = await saveNamed(new Date('2026-11-18T20:50:08.740Z'), {
+        name: 'customer.product.created',
+      });
+      expect(input.updatedAt.getTime()).toBeGreaterThanOrEqual(before);
+    });
+
+    it('keeps updatedAt increasing past a future updatedAt', async () => {
+      const future = new Date(Date.now() + 60000);
+      const input = await saveNamed(future, {
+        name: 'customer.product.created',
+      });
+      expect(input.updatedAt.getTime()).toBe(future.getTime() + 1);
+    });
+
+    it('leaves updatedAt to the db without an event name', async () => {
+      const input = await saveNamed(new Date('2026-11-18T20:50:08.740Z'));
+      expect(input.updatedAt).toBeUndefined();
+    });
+  });
+
   it('should not save empty events', async () => {
     const id = 'mock-1234';
     const ref = { collection, system, id };

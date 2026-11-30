@@ -136,14 +136,16 @@ Boolean query parameters (`asc`, `deleted`, `withContent`, `merge`, `latest`) mu
 
 **POST `/collections/:collection[:]migrate`**
 
-*   **Description:** Adds any indexes missing from an existing collection, e.g. ones added by a newer version. Indexes which already exist under another name are reused.
+*   **Description:** Updates an existing collection for a newer version:
+    *   Adds any missing indexes. Indexes which already exist under another name are reused.
+    *   Moves each record's `updatedAt` forward to its last event or deletion, where older versions left it behind (named events saved without other changes in MariaDB, and deletes in Postgres). History searches and replays rely on `updatedAt` being the time of the record's last change.
 *   **Example Request:**
     ```bash
     curl -X POST http://localhost:3000/collections/users:migrate
     ```
-*   **Response:** The collection ID, and each index with its status: `created`, or `exists` with the name of the existing index.
+*   **Response:** The collection ID, each index with its status (`created`, or `exists` with the name of the existing index), and the number of records whose `updatedAt` was repaired.
     ```json
-    { "id": "users", "indexes": [{ "table": "usersEvents", "name": "usersEvents_at_system_id_idx", "columns": ["at", "system", "id"], "status": "created" }] }
+    { "id": "users", "indexes": [{ "table": "usersEvents", "name": "usersEvents_at_system_id_idx", "columns": ["at", "system", "id"], "status": "created" }], "repairedRecords": 0 }
     ```
 *   **Notes:** Building an index on a large table can take minutes, and the request waits for it to finish. Writes are not blocked: Postgres builds indexes concurrently (except on partitioned tables), and MariaDB uses online DDL, which fails rather than locking the table if that isn't possible. If a Postgres build fails, it leaves an invalid index, which the next migration rebuilds. Responds with a 404 error if the collection doesn't exist.
 
